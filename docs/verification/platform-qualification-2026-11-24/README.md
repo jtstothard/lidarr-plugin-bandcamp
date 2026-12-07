@@ -84,10 +84,18 @@ Authorised by Jay on 2026-11-24 for his own Bandcamp account, read-only. Runs on
   Stop early with `systemctl disable --now bandcamp-web-canary.timer` and delete
   `/home/t3dev/bc-qual/canary/identity`.
 
-First result ([canary/results-2026-11-24.jsonl](canary/results-2026-11-24.jsonl)):
-2026-11-24T17:27:15Z, HTTP 200, `Valid`, no `identity` Set-Cookie. A single unchanged cookie is
-not evidence against rotation. Rotation, signed-out and challenge states stay UNKNOWN until the
-series observes them; the results file is to be committed when the series ends.
+**Series complete.** 39 observations from 2026-11-24T17:27:15Z to 2026-12-01T12:05:39Z, every one
+HTTP 200 `Valid`, `identity_set_cookie_seen` 0/39, `different_identity_seen` 0/39. The 18:05Z tick
+on 2026-12-01 fell past the authorised 18:00Z end, so the runner stopped the series
+(`end-of-window`), disabled the timer and deleted the identity file; both were re-checked on
+2026-12-07. Full results
+([canary/results-2026-11-24-to-2026-12-01.jsonl](canary/results-2026-11-24-to-2026-12-01.jsonl)),
+counts and the states left UNKNOWN in the final receipt
+([canary/summary-2026-12-01.md](canary/summary-2026-12-01.md)).
+[canary/results-2026-11-24.jsonl](canary/results-2026-11-24.jsonl) is the first-observation
+snapshot committed with #69, unchanged. Provider-initiated rotation, natural signed-out and
+natural challenge states were never observed and stay UNKNOWN; a single unchanged cookie is not
+evidence against rotation.
 
 ## #53: offline secret hygiene
 
