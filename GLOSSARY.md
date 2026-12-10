@@ -51,7 +51,13 @@
 
 **Email indexer**
 : The optional "Bandcamp Email" RSS indexer. It reads emailed claim links from the user's mailbox over IMAP,
-  read-only, and names each release from one anonymous read of its download page.
+  read-only, and names each release from one anonymous read of its download page. By default every
+  Bandcamp download email in the folder counts; "Only Starred Emails" limits it to flagged ones, since anyone
+  who knows the address can trigger such an email.
+
+**Bandcamp blocklist**
+: `BandcampBlocklist`, the plugin's `IBlocklistForProtocol` for the Bandcamp protocol. Lidarr only blocklists
+  failed grabs of protocols that have one; it matches by title, indexer and publish date.
 
 **Preview stream**
 : The 128kbps `mp3-128` audio behind the play button (`/stream`, `stream_redirect`, bcbits `/stream/`).
