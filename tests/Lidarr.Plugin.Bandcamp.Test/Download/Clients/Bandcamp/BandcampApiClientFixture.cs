@@ -570,7 +570,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         public async Task ResolveStatdownloadUrlAsync_CurrentBrowserExpirationDoesNotFetchStatusUrlOrRetryCredentials()
         {
             SetupGetAsync(CreateStringResponse("if ( window.Downloads ) { Downloads.statResult( {\"result\":\"err\",\"errortype\":\"ExpirationError\",\"url\":\"/status-only\",\"retry_url\":\"\"} ) };"));
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAsync<BandcampLinkExpiredException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 "identity=sentinel", "https://bandcamp.com/download/album/1?enc=flac", "flac"));
             Assert.Contains("download link has expired", error.Message);
             Assert.DoesNotContain("identity", error.Message);
@@ -590,16 +590,17 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         }
 
         [Theory]
-        [InlineData("\"\"", "download link has expired")]
-        [InlineData("\"https://files.example.com/free.mp3\"", "outside Bandcamp")]
-        public async Task ResolveStatdownloadUrlAsync_FreeDownloadWithoutUsableRetry_Throws(string retryUrl, string expected)
+        [InlineData("\"\"", "download link has expired", true)]
+        [InlineData("\"https://files.example.com/free.mp3\"", "outside Bandcamp", false)]
+        public async Task ResolveStatdownloadUrlAsync_FreeDownloadWithoutUsableRetry_Throws(string retryUrl, string expected, bool expired)
         {
             SetupGetAsync(CreateStringResponse("{\"result\":\"err\",\"errortype\":\"ExpiredFreeDownloadError\",\"retry_url\":" + retryUrl + "}"));
 
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAnyAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 string.Empty, "https://popplers5.bandcamp.com/download/track?enc=flac&fsig=old&id=1&ts=1.5", "flac"));
 
             Assert.Contains(expected, error.Message);
+            Assert.Equal(expired, error is BandcampLinkExpiredException);
             _innerHttpClientMock.Verify(c => c.ExecuteAsync(It.IsAny<HttpRequest>()), Times.Once);
         }
 
@@ -609,7 +610,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
             // Only the free-download error re-issues a link; purchase expiry semantics are unchanged.
             SetupGetAsync(CreateStringResponse("{\"result\":\"err\",\"errortype\":\"ExpirationError\",\"retry_url\":\"https://popplers5.bandcamp.com/download/album?enc=flac&sig=x\"}"));
 
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAsync<BandcampLinkExpiredException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 "identity=sentinel", "https://popplers5.bandcamp.com/download/album?enc=flac&sig=old", "flac"));
 
             Assert.Contains("download link has expired", error.Message);
@@ -1182,6 +1183,51 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
                     if (argPattern.IsMatch(code))
                     {
                         violations.Add($"{System.IO.Path.GetFileName(file)}:{i + 1}: {line}");
+                    }
+                }
+            }
+
+            Assert.Empty(violations);
+        }
+
+        /// <summary>
+        /// A URL or link handed to a logger, on any line of the statement, goes through
+        /// <c>BandcampDownloadLink.Redact</c>. Signed download links carry <c>sig</c>, <c>payment_id</c> and <c>id</c>.
+        /// </summary>
+        [Fact]
+        public void NoRawUrlsLoggedInSourceFiles()
+        {
+            var srcDir = System.IO.Path.GetFullPath(
+                System.IO.Path.Combine(
+                    System.IO.Path.GetDirectoryName(typeof(BandcampApiClientFixture).Assembly.Location)!,
+                    "..", "..", "..", "..", "..",
+                    "src", "Lidarr.Plugin.Bandcamp"));
+
+            // Public search page; the query is the artist and album being searched for, nothing signed.
+            var allowed = new System.Collections.Generic.HashSet<string> { "searchUrl" };
+            var statement = new System.Text.RegularExpressions.Regex(@"_logger\.(Trace|Debug|Info|Warn|Error|Fatal)\((?<args>[^;]*);",
+                System.Text.RegularExpressions.RegexOptions.Singleline);
+            var urlArgument = new System.Text.RegularExpressions.Regex(@"(?<![\w.])(?<name>[\w.]*(Url|Uri|Link|Href))\b(?!\s*\()",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var violations = new System.Collections.Generic.List<string>();
+
+            foreach (var file in System.IO.Directory.GetFiles(srcDir, "*.cs", System.IO.SearchOption.AllDirectories))
+            {
+                // String literals go first (they may hold ';'); an interpolated string keeps its holes.
+                var code = System.Text.RegularExpressions.Regex.Replace(System.IO.File.ReadAllText(file), "\\$?\"(?:[^\"\\\\]|\\\\.)*\"",
+                    m => m.Value.StartsWith("$", StringComparison.Ordinal)
+                        ? string.Join(" ", System.Text.RegularExpressions.Regex.Matches(m.Value, @"\{[^{}]*\}").Select(h => h.Value))
+                        : "\"\"");
+                foreach (System.Text.RegularExpressions.Match match in statement.Matches(code))
+                {
+                    var args = System.Text.RegularExpressions.Regex.Replace(match.Groups["args"].Value, @"BandcampDownloadLink\.Redact\([^()]*(\([^()]*\))?[^()]*\)", "REDACTED");
+                    foreach (System.Text.RegularExpressions.Match arg in urlArgument.Matches(args))
+                    {
+                        var name = arg.Groups["name"].Value;
+                        if (!allowed.Contains(name.Split('.')[^1]))
+                        {
+                            violations.Add($"{System.IO.Path.GetFileName(file)}: {name} in {match.Value.Trim()}");
+                        }
                     }
                 }
             }

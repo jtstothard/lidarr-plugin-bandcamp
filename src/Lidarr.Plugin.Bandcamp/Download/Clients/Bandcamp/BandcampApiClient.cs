@@ -336,8 +336,11 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             var request = builder.Build();
             var response = await _httpClient.ExecuteAsync(request);
 
-            var content = response.Content ?? string.Empty;
+            return ParseDownloadPageContent(response.Content ?? string.Empty);
+        }
 
+        private BandcampDownloadPageData? ParseDownloadPageContent(string content)
+        {
             // Try data-blob format first (current Bandcamp format on download pages)
             var blobMatch = DataBlobRegex.Match(content);
             if (blobMatch.Success)
@@ -370,6 +373,69 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             _logger.Debug("Bandcamp API: Failed to extract pagedata from download page");
             return null;
+        }
+
+        /// <summary>
+        /// Reads the download page behind a link from one of Bandcamp's "Your download from …" emails,
+        /// for the release's real artist and title (<c>digital_items[0]</c>) and format sizes. One
+        /// anonymous, rate-limited GET of the page the fan's own email links to: no account cookie, no
+        /// statdownload, no file. HTTP errors are read rather than thrown, so a Fastly challenge served
+        /// with 403 is still recognised: a challenge page or 429 throws
+        /// <see cref="BandcampPageUnavailableException"/> with <see cref="BandcampPageUnavailableException.Challenged"/>
+        /// set (and Bandcamp's Retry-After, if any), so the caller stops reading pages for a while. Any
+        /// other error status throws it unchallenged with the status, so a plain 403, 404 or 410 counts
+        /// against that one link only. The plugin never solves challenges.
+        /// </summary>
+        /// <returns>The parsed page, or null when the page carries no download data.</returns>
+        public async Task<BandcampDownloadPageData?> GetEmailedDownloadPageAsync(string emailedLink)
+        {
+            if (!BandcampDownloadLink.IsEmailedClaim(emailedLink))
+            {
+                throw new DownloadException("Only links from Bandcamp's download emails can be read here.");
+            }
+
+            _logger.Debug("Bandcamp API: Reading an emailed download page for its artist and title");
+
+            var request = _httpClient.CreateRequestBuilder(emailedLink, string.Empty).Build();
+            request.SuppressHttpError = true;
+            var response = await _httpClient.ExecuteAsync(request, observeIdentity: false).ConfigureAwait(false);
+            var content = response.Content ?? string.Empty;
+            var status = (int)response.StatusCode;
+
+            if (BandcampReleaseOffer.IsChallengePage(content))
+            {
+                throw new BandcampPageUnavailableException(
+                    "Bandcamp answered with a browser challenge page instead of the download page.", challenged: true, RetryAfter(response));
+            }
+
+            if (status == 429)
+            {
+                throw new BandcampPageUnavailableException(
+                    "Bandcamp asked for fewer requests (HTTP 429).", challenged: true, RetryAfter(response), status);
+            }
+
+            if (status < 200 || status >= 300)
+            {
+                // A plain 403 (no challenge body), 404 or 410 is about this link, not about every request.
+                throw new BandcampPageUnavailableException(
+                    $"Bandcamp answered HTTP {status} for the download page.", challenged: false, statusCode: status);
+            }
+
+            return ParseDownloadPageContent(content);
+        }
+
+        /// <summary>
+        /// Applies a backoff that is not tied to an account session (the email indexer's anonymous
+        /// reads): when <paramref name="canRequest"/> turns false, requests in this async flow throw
+        /// before they are sent, including one that was waiting for its rate-limit slot.
+        /// </summary>
+        internal IDisposable ObserveBackoff(Func<bool> canRequest) =>
+            _httpClient.ObserveSession((_, _) => Task.CompletedTask, _ => { }, canRequest);
+
+        private static string? RetryAfter(HttpResponse response)
+        {
+            var values = response.Headers.GetValues("Retry-After");
+            return values?.Length == 1 && !string.IsNullOrWhiteSpace(values[0]) ? values[0] : null;
         }
 
         /// <summary>
@@ -546,9 +612,13 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                                 }
 
                                 var expired = errorType is "ExpirationError" or "ExpiredFreeDownloadError";
-                                throw new DownloadException(expired
-                                    ? "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link."
-                                    : "Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");
+                                if (expired)
+                                {
+                                    throw new BandcampLinkExpiredException(
+                                        "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link.");
+                                }
+
+                                throw new DownloadException("Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");
                             }
                             if (root.TryGetProperty("download_url", out var archive) && archive.ValueKind == JsonValueKind.String &&
                                 !string.IsNullOrWhiteSpace(archive.GetString()))
@@ -912,17 +982,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
                 if (sizeMbEl.ValueKind == JsonValueKind.String)
                 {
-                    var raw = sizeMbEl.GetString();
-                    if (string.IsNullOrWhiteSpace(raw))
-                    {
-                        return 0;
-                    }
-
-                    var normalized = raw.Trim().Replace("MB", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-                    if (double.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out var mb))
-                    {
-                        return (long)(mb * 1024 * 1024);
-                    }
+                    return ParseSizeText(sizeMbEl.GetString());
                 }
             }
             catch
@@ -931,6 +991,34 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             }
 
             return 0;
+        }
+
+        /// <summary>
+        /// Bandcamp's <c>size_mb</c> is a string such as "98.2MB" or, for big lossless albums,
+        /// "1.2GB"; a bare number is megabytes. Unknown or malformed values are 0.
+        /// </summary>
+        internal static long ParseSizeText(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return 0;
+            }
+
+            var text = raw.Trim();
+            var multiplier = 1024d * 1024;
+            foreach (var (unit, factor) in new[] { ("GB", 1024d * 1024 * 1024), ("MB", 1024d * 1024), ("KB", 1024d), ("B", 1d) })
+            {
+                if (text.EndsWith(unit, StringComparison.OrdinalIgnoreCase))
+                {
+                    text = text[..^unit.Length].Trim();
+                    multiplier = factor;
+                    break;
+                }
+            }
+
+            return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value > 0 && !double.IsInfinity(value)
+                ? (long)Math.Min(value * multiplier, long.MaxValue / 2d)
+                : 0;
         }
 
         private BandcampDownloadPageData ParseDownloadPagedata(string json)
@@ -988,9 +1076,14 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                     }
 
                     // Extract title info
-                    if (item.TryGetProperty("title", out var title))
+                    if (item.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
                     {
                         downloadItem.Title = title.GetString();
+                    }
+
+                    if (item.TryGetProperty("artist", out var artist) && artist.ValueKind == JsonValueKind.String)
+                    {
+                        downloadItem.Artist = artist.GetString();
                     }
 
                     data.DownloadItems.Add(downloadItem);
@@ -1049,8 +1142,49 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         public long ItemId { get; set; }
         public string ItemType { get; set; } = "album";
         public string? Title { get; set; }
+        public string? Artist { get; set; }
         public Dictionary<string, string> DownloadUrls { get; set; } = new();
         public Dictionary<string, long> DownloadSizes { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Bandcamp's resolver reported the signed link as expired (<c>ExpirationError</c> or an
+    /// <c>ExpiredFreeDownloadError</c> with no <c>retry_url</c>).
+    /// </summary>
+    public class BandcampLinkExpiredException : DownloadException
+    {
+        public BandcampLinkExpiredException(string message)
+            : base(message)
+        {
+        }
+    }
+
+    /// <summary>
+    /// A page read was refused or challenged. <see cref="Challenged"/> means Bandcamp is pushing back
+    /// on every request (a Fastly challenge page or HTTP 429), so callers must stop reading pages for a
+    /// while. <see cref="Gone"/> means Bandcamp refused this one page for good (HTTP 403, 404 or 410
+    /// without a challenge): an expired or revoked link, not a reason to stop reading other pages.
+    /// </summary>
+    public class BandcampPageUnavailableException : DownloadException
+    {
+        public BandcampPageUnavailableException(string message, bool challenged, string? retryAfter = null, int? statusCode = null)
+            : base(message)
+        {
+            Challenged = challenged;
+            RetryAfter = retryAfter;
+            StatusCode = statusCode;
+        }
+
+        public bool Challenged { get; }
+
+        /// <summary>The HTTP status Bandcamp answered with, when the read got an answer.</summary>
+        public int? StatusCode { get; }
+
+        /// <summary>This page is refused or missing (403, 404, 410) and no challenge was served.</summary>
+        public bool Gone => !Challenged && StatusCode is 403 or 404 or 410;
+
+        /// <summary>Bandcamp's Retry-After header value, when it sent one.</summary>
+        public string? RetryAfter { get; }
     }
 
     /// <summary>

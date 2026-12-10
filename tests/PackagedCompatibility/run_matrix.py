@@ -45,6 +45,9 @@ def main():
             if args.scan:
                 scanner = root / 'scanner'
                 subprocess.run(['dotnet', 'build', str(HERE / 'Scanner/Scanner.csproj'), '-c', 'Release', '-o', str(scanner)], check=True, env=env)
+            # Every invocation runs even after a failure, and all failures are reported together, so a
+            # package that predates a newer scenario still shows its original ABI break.
+            failures = []
             for key, pin in pins.items():
                 archive_path = fetch(key, key + '.tar.gz', pins)
                 runtime = root / key
@@ -57,10 +60,12 @@ def main():
                     print(f"{pin['version']} {scenario}: exit {probe.returncode}")
                     receipt.setdefault('invocations', []).append({'command': command, 'exit': probe.returncode, 'stderr': probe.stderr})
                     if probe.returncode != 0:
-                        raise RuntimeError(f'{command}: {probe.stdout} {probe.stderr}')
+                        failures.append(f'{command}: {probe.stdout} {probe.stderr}')
+                        continue
                     result = json.loads(probe.stdout)
                     if not result['behavioralPassed']:
-                        raise RuntimeError('Behavior assertion did not pass')
+                        failures.append(f'{command}: Behavior assertion did not pass')
+                        continue
                     receipt['results'].append({'runtime': pin['version'], **result})
                 if args.scan:
                     scan_command = ['dotnet', str(scanner / 'Scanner.dll'), str(runtime), str(plugin)]
@@ -70,7 +75,9 @@ def main():
                     result = json.loads(scan.stdout)
                     receipt.setdefault('scans', []).append({'runtime': pin['version'], **result})
                     if scan.returncode != 0:
-                        raise RuntimeError(f'ABI scan failed: {scan.stdout} {scan.stderr}')
+                        failures.append(f'ABI scan failed: {scan.stdout} {scan.stderr}')
+            if failures:
+                raise RuntimeError('\n'.join(failures))
         receipt['passed'] = True
     except Exception as error:
         receipt['passed'] = False

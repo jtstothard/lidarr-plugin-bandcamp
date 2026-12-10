@@ -11,9 +11,9 @@ support for it. Plugin v1.1.2 remains incompatible with 3.2.1.5196.
 
 | Lidarr build | Health warning constructor | Managed packaged scenarios |
 | --- | --- | --- |
-| 3.1.4.5029 | legacy four arguments | healthy, warning, restored, disabled, multiple, retag |
-| 3.2.1.5196 nightly | five arguments including reason | healthy, warning, restored, disabled, multiple, retag |
-| 4.0.0.5292 develop | five arguments including reason | healthy, warning, restored, disabled, multiple, retag |
+| 3.1.4.5029 | legacy four arguments | healthy, warning, restored, disabled, multiple, retag, email |
+| 3.2.1.5196 nightly | five arguments including reason | healthy, warning, restored, disabled, multiple, retag, email |
+| 4.0.0.5292 develop | five arguments including reason | healthy, warning, restored, disabled, multiple, retag, email |
 
 [matrix.json](matrix.json) pins official Linux x64 archives, release/asset IDs, release
 commits, archive hashes and extracted Core hashes. Each scenario uses a fresh process,
@@ -47,6 +47,41 @@ so the expected recording and release-track IDs come from each version's own sem
 the plugin's. Against the published v1.3.0 package this scenario passes on both 3.x builds and fails
 on 4.0.0.5292 with the production exception. The 4.0 ABI scan of v1.3.0 reports exactly the two
 removed accessors.
+
+## Email indexer and merged mail libraries (#75)
+
+The optional Bandcamp Email indexer uses MailKit 4.17.0, MimeKit 4.17.0 and BouncyCastle.Cryptography
+2.6.2. Lidarr installs one DLL per plugin, so `src/Lidarr.Plugin.Bandcamp/ILRepack.targets` merges the
+three into `Lidarr.Plugin.Bandcamp.dll` (Release builds) and internalizes them. Every supported Lidarr
+ships its own MailKit, MimeKit and BouncyCastle for email notifications, in versions that differ from
+build to build; the merged copies have no public types and no separate assembly identity, so the two
+never meet. The merged code's remaining framework references (`System.Formats.Asn1`,
+`System.Security.Cryptography.Pkcs`, version 8.0) are satisfied by every supported runtime. MailKit
+4.17.0 is the first 4.x release clear of GHSA-9j88-vvj5-vhgr (STARTTLS response injection) whose net8.0
+dependencies stay at 8.0. 4.18 raises them to 10.0 (`System.Formats.Asn1` 10.0.13), which has not been
+checked against Lidarr 3's .NET 8 runtime.
+
+The `email` scenario runs the packaged DLL against each runtime and checks:
+
+- no exported type or assembly reference from MailKit, MimeKit or BouncyCastle; MailKit's `ImapClient`
+  is present but internal; none of the runtime's own copies is loaded;
+- Lidarr's own container scan (`AutoAddServices` over the plugin assembly, with Lidarr's DryIoc rules)
+  registers no service type from the merged libraries, registers the indexer, mailbox reader and
+  release cache, and resolves the cache as a singleton;
+- the same scan registers `BandcampBlocklist` as an `IBlocklistForProtocol` (Lidarr ships one only for
+  torrent and usenet); the container composes the runtime's own `BlocklistService` with it, and that
+  service blocklists a failed emailed claim (a `DownloadFailedEvent` carrying grab-history data) and
+  rejects the same release on the next sync while letting a later claim through, and still offers a
+  purchase whose grab failed (its row blocks nothing);
+- Lidarr's `SchemaBuilder` builds the settings schema (field order including **Only Starred Emails**, masked username and password,
+  2 encryption and 8 format options) and reads changed values back with `ReadFromSchema`;
+- the indexer, built from that runtime's types, passes `Test()` and `FetchRecent()` turns one synthetic
+  email into `Probe Artist - Probe Album [WEB] [FLAC]` through a loopback TLS IMAP server
+  (`FakeImapServer.cs`, shared with the unit tests) and one fake, cookie-less download page read;
+- the IMAP session used `EXAMINE` and `BODY.PEEK` only: no `SELECT`, `STORE`, `COPY`, `MOVE`,
+  `EXPUNGE`, `CLOSE`, `APPEND` or `DELETE`, and no message gained a flag.
+
+Only loopback traffic is involved; no credentials, mailbox or Bandcamp request.
 
 ## Lidarr 4 installer asset
 

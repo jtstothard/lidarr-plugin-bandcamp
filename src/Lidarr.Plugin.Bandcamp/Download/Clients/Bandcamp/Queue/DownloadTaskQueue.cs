@@ -64,7 +64,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             await _channel.Writer.WriteAsync(item, _cts.Token).ConfigureAwait(false);
 
             _logger.Debug("Bandcamp download queue: Enqueued download {0} for '{1}'",
-                item.DownloadId, item.AlbumUrl);
+                item.DownloadId, BandcampDownloadLink.Redact(item.AlbumUrl));
 
             return item.DownloadId;
         }
@@ -124,7 +124,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         private async Task ProcessItemAsync(BandcampDownloadItem item, CancellationToken cancellationToken)
         {
             _logger.Debug("Bandcamp download queue: Starting download {0} for '{1}'",
-                item.DownloadId, item.AlbumUrl);
+                item.DownloadId, BandcampDownloadLink.Redact(item.AlbumUrl));
 
             try
             {

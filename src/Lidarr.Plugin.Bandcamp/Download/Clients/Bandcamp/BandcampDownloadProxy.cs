@@ -92,6 +92,16 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             }
         }
 
+        /// <summary>
+        /// What to do when a link from Bandcamp's download email stops working. Older emailed links
+        /// only download for a fan account that lists the address the email went to.
+        /// </summary>
+        internal const string EmailedClaimHelp =
+            "Older emailed links only download for a Bandcamp account that lists the address the email was sent to: " +
+            "add it under Bandcamp Settings → Fan → Payment email addresses, then grab the release again. " +
+            "If it still fails, claim the release again in your browser for a fresh email. " +
+            "The plugin never submits an email address for you.";
+
         private async Task ExecuteDownloadCoreAsync(
             BandcampDownloadItem item, CancellationToken cancellationToken)
         {
@@ -296,10 +306,14 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             var pageData = await _apiClient.GetDownloadPageDataAsync(
                 cookies, downloadPageUrl).ConfigureAwait(false);
 
+            var emailedClaim = BandcampDownloadLink.IsEmailedClaim(downloadPageUrl);
+
             if (pageData == null || pageData.DownloadItems.Count == 0)
             {
                 // Never echo the page URL: download pages carry signed credentials.
-                throw new DownloadException(item.IsFreeDownload
+                throw new DownloadException(emailedClaim
+                    ? $"Bandcamp's emailed download page for '{item.Title}' had no downloads. " + EmailedClaimHelp
+                    : item.IsFreeDownload
                     ? $"Bandcamp's free download page for '{item.Title}' had no downloads. The link may have expired, " +
                       "or the artist's free downloads may be used up for now; claim it again from the release page."
                     : $"Failed to extract download URLs from the download page for '{item.Title}'.");
@@ -348,8 +362,18 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 {
                     var progressStream = new ProgressReportingStream(fileStream, item);
 
-                    var resolvedDownload = await _apiClient.ResolveStatdownloadUrlAsync(
-                        cookies, downloadUrl, formatKey, progressStream).ConfigureAwait(false);
+                    BandcampResolvedDownload? resolvedDownload;
+                    try
+                    {
+                        resolvedDownload = await _apiClient.ResolveStatdownloadUrlAsync(
+                            cookies, downloadUrl, formatKey, progressStream).ConfigureAwait(false);
+                    }
+                    catch (BandcampLinkExpiredException) when (emailedClaim)
+                    {
+                        throw new BandcampLinkExpiredException(
+                            $"Bandcamp says the emailed download link for '{item.Title}' has expired (ExpirationError, no retry link). " +
+                            EmailedClaimHelp);
+                    }
 
                     if (resolvedDownload?.ArchiveWrittenToDestination != true)
                     {

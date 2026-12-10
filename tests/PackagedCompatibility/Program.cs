@@ -42,6 +42,27 @@ if (scenario == "retag")
     }, new JsonSerializerOptions { WriteIndented = true }));
     return retag.Passed ? 0 : 1;
 }
+if (scenario == "email")
+{
+    // #75: the merged mail libraries stay internal, Lidarr's container and schema builder accept the
+    // email indexer, and one synthetic email becomes one release through a read-only IMAP session.
+    if (expected != "behavior")
+        throw new ArgumentException("The email scenario only runs as behavior");
+    var email = EmailProbe.Run(plugin, context);
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        processId = Environment.ProcessId,
+        hostRuntime = Environment.Version.ToString(),
+        scenario,
+        diagnosticPassed = false,
+        behavioralPassed = email.Passed,
+        observed = email.Observed,
+        exception = email.Error?.GetType().FullName,
+        message = email.Error?.Message,
+        assemblies = LoadedAssemblies()
+    }, new JsonSerializerOptions { WriteIndented = true }));
+    return email.Passed ? 0 : 1;
+}
 object? provider = null;
 if (scenario is "healthy" or "warning" or "restored" or "disabled" or "multiple")
 {

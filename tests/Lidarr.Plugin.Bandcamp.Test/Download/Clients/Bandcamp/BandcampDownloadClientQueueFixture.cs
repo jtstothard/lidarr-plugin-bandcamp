@@ -213,6 +213,43 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
             return client;
         }
 
+        [Fact]
+        public async Task QueueLogs_NeverCarryTheSignedValuesOfAnEmailedLink()
+        {
+            const string sig = "0123456789abcdef0123456789abcdef";
+            var target = new NLog.Targets.MemoryTarget { Layout = "${level} ${message} ${exception:format=tostring}" };
+            var config = new NLog.Config.LoggingConfiguration();
+            config.AddRule(LogLevel.Trace, LogLevel.Fatal, target);
+            var logger = new LogFactory { Configuration = config }.GetLogger("queue-log-test");
+            var proxy = new BlockingProxy();
+            using (var queue = new DownloadTaskQueue(proxy, new BandcampDownloadRegistry(), logger))
+            {
+                await queue.EnqueueAsync(new BandcampDownloadItem
+                {
+                    DownloadId = "d1",
+                    AlbumUrl = $"https://bandcamp.com/download?from=email&id=1000000001&payment_id=2000000001&sig={sig}&type=album#format=flac",
+                    Title = "t",
+                    OutputPath = Path.Combine(Path.GetTempPath(), "bandcamp-queue-log-test")
+                });
+
+                // Both the enqueue and the start of processing log the link.
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!target.Logs.Any(l => l.Contains("Starting download")) && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                proxy.Release();
+            }
+
+            var logs = string.Join("\n", target.Logs);
+            Assert.Contains("Starting download", logs);
+            Assert.Contains("https://bandcamp.com/download?from=email&id=<redacted>&payment_id=<redacted>&sig=<redacted>&type=album#format=flac", logs);
+            Assert.DoesNotContain(sig, logs);
+            Assert.DoesNotContain("2000000001", logs);
+            Assert.DoesNotContain("1000000001", logs);
+        }
+
         private sealed class BlockingProxy : IBandcampDownloadProxy
         {
             private readonly TaskCompletionSource<bool> _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);

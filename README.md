@@ -4,9 +4,9 @@
 
 Bandcamp indexer and download client for Lidarr. Searches your Bandcamp collection and downloads albums you've bought, plus releases artists give away free when you hand it the link.
 
-> **Search only finds music you own.** It connects to your Bandcamp account and searches your purchase history. Free downloads don't enter your collection, so you send those to Lidarr yourself: see [Free and name-your-price downloads](#free-and-name-your-price-downloads).
+> **Search only finds music you own.** It connects to your Bandcamp account and searches your purchase history. Free downloads don't enter your collection, so you send those to Lidarr yourself (see [Free and name-your-price downloads](#free-and-name-your-price-downloads)), or let the optional [email indexer](#pick-up-emailed-free-downloads-automatically) pick up Bandcamp's download emails.
 
-**Boundary:** the plugin only downloads what Bandcamp's own download page gives you: your purchases, and releases the artist offers as a free download. It never captures 128kbps preview streams, never works around a price or email gate, and never gives an artist your email address. Bandcamp's Acceptable Use Policy prohibits automated scraping; the plugin keeps to user-initiated, rate-limited requests (one every 2 seconds) and stops at Bandcamp's challenge pages, but how Bandcamp treats automated access to your account is a risk you take on.
+**Boundary:** the plugin only downloads what Bandcamp's own download page gives you: your purchases, and releases the artist offers as a free download. It never captures 128kbps preview streams, never works around a price or email gate, and never gives an artist your email address. The optional email indexer only reads download emails you already received; it never changes your mailbox. Bandcamp's Acceptable Use Policy prohibits automated scraping; the plugin keeps to user-initiated, rate-limited requests (one every 2 seconds) and stops at Bandcamp's challenge pages, but how Bandcamp treats automated access to your account is a risk you take on.
 
 ## Requirements
 
@@ -162,9 +162,54 @@ A free single track arrives as one bare audio file. The plugin names it after Li
 
 Free download links are signed by Bandcamp and expire. If a grab says the link expired or the page had no downloads, claim it again. The artist's monthly free-download allowance can also run out. Lidarr logs pushed links at Info level; a free link only grants that one free download.
 
+## Pick up emailed free downloads automatically
+
+The **Bandcamp Email** indexer (optional, RSS only) reads Bandcamp's "Your download from …" emails from your mailbox and offers each link to Lidarr, so you don't have to push them by hand. You still claim each release in your browser, typing your own email address; the plugin only reads the email Bandcamp sends you afterwards.
+
+1. Set up the Bandcamp download client first: emailed links download through its session.
+2. **Settings → Indexers → Add** (`+`) → **Bandcamp Email**.
+3. Fill in your IMAP server (Gmail: `imap.gmail.com`, port 993, SSL/TLS), username and password. Gmail and most big providers need an **app password**: for Gmail, turn on 2-Step Verification, then create one under *App passwords*.
+4. **Folder** is `INBOX` by default. If you archive or filter these emails in Gmail, use `[Gmail]/All Mail` (Gmail accounts that show it as `[Google Mail]/All Mail` or a translated name are found through the server's "All Mail" marker).
+5. Decide on **Only Starred Emails** (see [Who can put a release in your inbox](#who-can-put-a-release-in-your-inbox)).
+6. **Test**, then **Save**. Make sure **Enable RSS** is on and the Bandcamp protocol is on in your [Delay Profile](#delay-profile-dont-skip-this).
+
+On each RSS sync Lidarr matches the emailed releases against your wanted albums and grabs them through the Bandcamp download client. If a grab of an emailed release fails (an expired link, say), Lidarr blocklists that release like a failed usenet or torrent grab, so it is not grabbed again on the next sync; remove it under **Activity → Blocklist** to retry. Only that email's release is blocked: a later email for the same album is a new release. Purchases and search results are never blocklisted and are retried as before; Lidarr still lists a failed one under **Activity → Blocklist**, with a message saying it blocks nothing.
+
+### Who can put a release in your inbox
+
+Bandcamp sends a download email to whatever address someone types when claiming a free or $0 release. So anyone who knows your address can claim a release in your name, and with the default settings the indexer will offer it to Lidarr like one you claimed yourself. Lidarr still only grabs releases that match an album you want, and the plugin only downloads what Bandcamp's own download page offers, but it could be a release you didn't choose.
+
+If that matters to you, turn on **Only Starred Emails**: the indexer then only counts download emails you have starred (Gmail) or flagged (other mail apps). The plugin searches for starred mail and then reads each message's flags itself, so a server whose search ignores the star can't let others through. Starring or unstarring takes effect on the next sync. It only reads the star; it never sets or clears it.
+
+| Setting | Default | What it does |
+|---|---|---|
+| Encryption | SSL/TLS | SSL/TLS (993) or STARTTLS (143). There is no unencrypted option, and the server certificate is checked. |
+| Only Starred Emails | Off | On: only starred/flagged download emails count. See above. |
+| Look Back | 30 days | Only emails this recent are read, so old claims don't flood RSS. 1–365. |
+| Format | FLAC | The format offered and downloaded (`#format=…`). The title carries the matching quality (`[FLAC]`, `[MP3 320]`, …), so pick one your quality profile accepts. AIFF is tagged `[AIFF PCM]`, which Lidarr rates as **WAV** (it has no AIFF quality). Ogg Vorbis needs a bitrate for Lidarr to rate it; the indexer works it out from the release's MP3 320 size on the same page, and skips the release (with an Info log line) if it can't. |
+| Page Reads Per Sync (advanced) | 3 | See below. 1–10. |
+
+**What it reads, and what it never does.** It opens the folder read-only (IMAP `EXAMINE`) and fetches with `BODY.PEEK`, so nothing is marked read. It never sets flags, moves, copies, deletes or expunges anything. For each new match of the server search it first fetches only the size and the From, Subject and Date headers. It fetches the whole message only if it has exactly one sender, a single plain address at `bandcamp.com` (or a subdomain) written out in the header itself (not hidden in an encoded name), a subject starting "Your download from", and is under 1 MB. Each message is fetched and parsed once per Lidarr run; one that can't be parsed is skipped from then on and never stops the rest.
+
+The IMAP connection is made directly by the plugin's mail library and does **not** go through a proxy set in Lidarr's settings.
+
+**Artist and title come from Bandcamp, not the email.** A label's email names the label ("Your download from Big Label"), which would match no album. So for each new email the indexer reads that email's Bandcamp download page once, anonymously and with the usual 2-second rate limit, and takes the release's artist and title from it. Nothing else is fetched from Bandcamp until Lidarr grabs the release. To keep that gentle:
+
+- At most **Page Reads Per Sync** new emails are looked up per RSS sync; the rest wait for the next sync. The allowance is per 5 minutes for the whole of Lidarr, so a manual sync straight after a scheduled one (or a second email indexer) shares it, and two syncs never read the same page at once. A looked-up email is remembered while Lidarr runs, so it is never read again.
+- If a page can't be read (network error, server error), that email waits 30 minutes, then 1, 2, 4 … hours, up to a day. A page with no release data, or one Bandcamp refuses or doesn't have (HTTP 403, 404 or 410; usually an expired or revoked link), waits a day; after three such reads the email is given up until Lidarr restarts. Other emails are read as usual meanwhile.
+- If Bandcamp answers with a challenge page or HTTP 429, all page reads stop for an hour, or for as long as Bandcamp's `Retry-After` says (at most a day). They also wait while the Bandcamp download client is waiting out a rate limit. The plugin never solves challenges.
+
+Release titles look like `Artist - Album [WEB] [FLAC]`. Brackets and parentheses inside the artist or album name are dropped (`Blossom (Teenage Fire Remix)` becomes `Blossom Teenage Fire Remix`), because Lidarr's parser ignores bracketed parts and the title would match no album. A name that is nothing but brackets, like `( )`, can't be matched by Lidarr in any form, so that release is skipped; grab it by hand. If the page offers no download in your **Format**, the release is skipped and an Info log line says why.
+
+**Expired links.** Fresh emailed links download fine. Older ones can fail with Bandcamp's `ExpirationError`; the grab then fails with a message saying so. Add the address the email went to under Bandcamp **Settings → Fan → Payment email addresses** and grab again, or claim the release again for a fresh email.
+
+**Privacy.** The username and password are stored as masked fields in Lidarr's database, like the Bandcamp password; anyone with access to Lidarr's database or API key can read them. The plugin never logs them, your email address, message contents or the emailed links (whose `sig` and `payment_id` work like a password for that download); log lines name an email by a short key and its title. The key is an HMAC of the link's ids keyed with the link's own secret `sig`, so it can't be turned back into `payment_id`. Lidarr itself records a grabbed release's download link in its history, as it does for every Bandcamp release.
+
 ## Limitations
 
-- Search only finds albums you've bought on Bandcamp. No public search, and no automatic discovery of free releases.
+- Search only finds albums you've bought on Bandcamp. No public search, and no automatic discovery of free releases. The email indexer offers every Bandcamp download email in its folder, including ones someone else triggered with your address, unless **Only Starred Emails** is on.
+- The email indexer's IMAP connection ignores Lidarr's proxy settings.
+- The email indexer is RSS only: it can't answer a search, and it only offers releases Lidarr already wants.
 - Shared search uses the selected owner's current session. Legacy independent search still needs its own pasted identity.
 - Login can't get past a Bandcamp captcha. Paste a cookie instead.
 - Searches your collection, not the full Bandcamp catalog.
@@ -179,6 +224,9 @@ Check the Bandcamp health warning on System → Status and follow the matching s
 
 **A download completes but the import says "Album match is not close enough"**
 Plugin versions before v1.3.1 couldn't write tags on Lidarr 4, so single tracks arrived without an album tag. Update the plugin. For a download that's already stuck, use Activity → Queue → Manual Import.
+
+**The email indexer finds nothing**
+Check that the emails are in the configured folder (Gmail users who archive them: `[Gmail]/All Mail`), are newer than **Look Back**, and come from bandcamp.com with a subject starting "Your download from". Forwarded copies don't count. With **Only Starred Emails** on, star the emails you want. Check the log at Info level for a "not offering" line (wrong **Format**, say). Lidarr only grabs releases that match a wanted album, and the **Bandcamp** protocol must be on in your Delay Profile. Releases waiting on a download page read show up after a later RSS sync.
 
 **Search returns nothing**
 Check that you actually bought the album on Bandcamp. Free and $0 downloads never show up in search; push them instead (see [Free and name-your-price downloads](#free-and-name-your-price-downloads)). Also make sure the Bandcamp protocol is enabled in your Delay Profile (Settings → Profiles → Delay Profiles).
@@ -205,6 +253,6 @@ is opt-in only; its default tool invocation performs no account access.
 
 ## Lidarr runtime compatibility
 
-The session-health check and download retagging are checked against the pinned Lidarr 3.1.4.5029,
+The session-health check, download retagging and the email indexer (with its merged mail libraries) are checked against the pinned Lidarr 3.1.4.5029,
 3.2.1.5196 and 4.0.0.5292 builds. See the [support policy and packaged-runtime checks](tests/PackagedCompatibility/SUPPORT.md)
 for exact inputs, scope and reproduction commands. Other builds require qualification.

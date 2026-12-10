@@ -552,6 +552,9 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
             }
         }
 
+        /// <summary>When this session's current Bandcamp rate limit ends, or null when none is active.</summary>
+        internal DateTime? RateLimitedUntilUtc => _rateLimit is { } limit && Clock() < limit.UntilUtc ? limit.UntilUtc : null;
+
         private bool HasActiveRateLimit()
         {
             // Clock may be supplied externally; do not hold the expiry lock while invoking it.

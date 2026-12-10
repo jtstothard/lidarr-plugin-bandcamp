@@ -38,8 +38,10 @@ python3 tests/PackagedCompatibility/run.py
 ```
 
 `gate.py` has no scenario-selection option: release checks always execute healthy,
-warning, restored, disabled, multiple and retag for **every** pinned runtime in `matrix.json`
-(3.1.4.5029, 3.2.1.5196, 4.0.0.5292) in fresh processes.
+warning, restored, disabled, multiple, retag and email for **every** pinned runtime in `matrix.json`
+(3.1.4.5029, 3.2.1.5196, 4.0.0.5292) in fresh processes. Every invocation runs even after a
+failure, and the error lists all failures, so a package that predates a newer scenario (the
+known-bad v1.1.2 control has no email indexer) still reports its original `MissingMethodException`.
 It checks exactly the one-DLL distribution format currently published by this repository;
 extra/duplicate entries fail rather than leave distributed payloads unchecked. The `net10.0`
 ZIP for Lidarr 4's installer is not separately gated: `verify_distribution.py <net8.0.zip>
