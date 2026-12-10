@@ -72,6 +72,15 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
                 var uids = await SearchAsync(folder, query, token).ConfigureAwait(false);
                 var mailboxKey = MailboxKey(query, folder.UidValidity);
                 var newest = uids.OrderByDescending(u => u.Id).Take(Math.Max(1, query.MaxMessages)).ToList();
+                if (query.OnlyFlagged && newest.Count > 0)
+                {
+                    // The FLAGGED search is not trusted alone: read the flags (FETCH FLAGS, read-only) and keep
+                    // only starred messages. Not cached, so starring or unstarring takes effect on the next sync.
+                    var flags = await folder.FetchAsync(newest, MessageSummaryItems.UniqueId | MessageSummaryItems.Flags, token).ConfigureAwait(false);
+                    var starred = flags.Where(f => f.Flags is { } set && set.HasFlag(MessageFlags.Flagged)).Select(f => f.UniqueId.Id).ToHashSet();
+                    newest = newest.Where(u => starred.Contains(u.Id)).ToList();
+                }
+
                 var unknown = newest.Where(u => !_parsed.ContainsKey(mailboxKey + "|" + u.Id)).ToList();
                 var fetched = 0;
                 var skipped = 0;
@@ -173,12 +182,25 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
         private static (string? Address, string? Name) StrictSender(HeaderList? headers) =>
             headers == null
                 ? (null, null)
-                : StrictSender(headers.Where(h => h.Id == HeaderId.From).Select(h => h.Value).ToList());
+                : StrictSender(headers.Where(h => h.Id == HeaderId.From).Select(RawValue).ToList());
 
         /// <summary>
-        /// The one sender of a message, or nulls, from the values of its From headers. Exactly one From
-        /// header holding exactly one mailbox (no group, no source route), whose raw address text has
-        /// exactly one <c>@</c> and matches what MimeKit parsed. Anything looser is treated as not from Bandcamp.
+        /// A header's value as it was sent: unfolded but not RFC 2047 decoded. <see cref="Header.Value"/>
+        /// decodes encoded-words, which would turn <c>=?utf-8?q?Bandcamp_=3Cnoreply=40bandcamp.com=3E?=</c>
+        /// (a display name with no address at all) into <c>Bandcamp &lt;noreply@bandcamp.com&gt;</c>.
+        /// </summary>
+        private static string RawValue(Header header)
+        {
+            var text = Encoding.UTF8.GetString(header.RawValue);
+            return text.Replace("\r\n", string.Empty).Replace("\n", string.Empty).Trim();
+        }
+
+        /// <summary>
+        /// The one sender of a message, or nulls, from the raw (undecoded) values of its From headers.
+        /// Exactly one From header holding exactly one mailbox (no group, no source route), whose raw
+        /// address text is a plain addr-spec with exactly one <c>@</c> and matches what MimeKit parsed.
+        /// An address that only appears once encoded-words are decoded does not count. Anything looser is
+        /// treated as not from Bandcamp.
         /// </summary>
         internal static (string? Address, string? Name) StrictSender(IReadOnlyList<string> fromValues)
         {
@@ -196,7 +218,7 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
             }
 
             var raw = RawAddress(value);
-            if (raw == null || raw.Count(c => c == '@') != 1 ||
+            if (raw == null || raw.Count(c => c == '@') != 1 || raw.Contains("=?", StringComparison.Ordinal) ||
                 !string.Equals(raw, mailbox.Address, StringComparison.OrdinalIgnoreCase))
             {
                 return (null, null);

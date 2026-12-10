@@ -55,6 +55,9 @@ public sealed class FakeImapServer : IDisposable
     /// </summary>
     public Dictionary<string, string> SpecialUse { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Accepts the FLAGGED search key but ignores it, like a server whose search is wrong.</summary>
+    public bool IgnoreFlaggedSearch { get; set; }
+
     /// <summary>Every command line received (LOGIN arguments replaced), in order.</summary>
     public IReadOnlyList<string> Commands => _commands.ToArray();
 
@@ -350,7 +353,7 @@ public sealed class FakeImapServer : IDisposable
 
         private int Sequence(FakeImapMessage message) => _server.Folders[_folder!].IndexOf(message) + 1;
 
-        private static List<FakeImapMessage> Search(List<FakeImapMessage> messages, List<string> args)
+        private List<FakeImapMessage> Search(List<FakeImapMessage> messages, List<string> args)
         {
             IEnumerable<FakeImapMessage> result = messages;
             for (var i = 0; i < args.Count; i++)
@@ -378,7 +381,11 @@ public sealed class FakeImapServer : IDisposable
                     case "ALL":
                         break;
                     case "FLAGGED":
-                        result = result.Where(m => m.Flags.Contains("\\Flagged"));
+                        if (!_server.IgnoreFlaggedSearch)
+                        {
+                            result = result.Where(m => m.Flags.Contains("\\Flagged"));
+                        }
+
                         break;
                     default:
                         throw new InvalidOperationException("Unsupported search key in fake server: " + key);

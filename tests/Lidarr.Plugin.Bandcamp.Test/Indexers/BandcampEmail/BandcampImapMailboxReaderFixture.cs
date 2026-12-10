@@ -273,6 +273,44 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
             Assert.Null(BandcampDownloadEmail.TryParse(parsed));
         }
 
+        [Theory]
+        // Encoded-words decode to a Bandcamp address, but the header as sent holds no address at all.
+        [InlineData("=?utf-8?q?Bandcamp_=3Cnoreply=40bandcamp.com=3E?=")]
+        [InlineData("=?utf-8?q?noreply=40bandcamp.com?=")]
+        [InlineData("=?utf-8?b?Tm9yZXBseSA8bm9yZXBseUBiYW5kY2FtcC5jb20+?=")]
+        public void EncodedWordFrom_IsNotABandcampSender(string from)
+        {
+            var raw = $"From: {from}\r\nSubject: Your download from Bandcamp\r\nDate: Tue, 01 Dec 2026 12:00:00 +0000\r\n\r\n{Link(1)}\r\n";
+
+            var parsed = BandcampImapMailboxReader.ToMailboxMessage(System.Text.Encoding.ASCII.GetBytes(raw));
+
+            Assert.Null(parsed.FromAddress);
+            Assert.Null(BandcampDownloadEmail.TryParse(parsed));
+        }
+
+        [Fact]
+        public async Task EncodedWordFrom_ThroughTheReader_IsNotTreatedAsBandcamp()
+        {
+            _server.Inbox.Add(FakeImapMessage.BandcampDownload(91, Now.AddDays(-1), "Bandcamp", "Spoofed", Link(1),
+                fromHeader: "=?utf-8?q?Bandcamp_=3Cnoreply=40bandcamp.com=3E?="));
+
+            var result = await _reader.ReadDownloadEmailsAsync(Query());
+
+            Assert.Empty(result.Emails);
+            Assert.False(BodyFetched(_server, 91));
+        }
+
+        [Fact]
+        public void EncodedDisplayName_WithARealAddress_IsStillBandcamp()
+        {
+            var raw = $"From: =?utf-8?q?Caf=C3=A9_Records?= <noreply@bandcamp.com>\r\nSubject: Your download from Bandcamp\r\nDate: Tue, 01 Dec 2026 12:00:00 +0000\r\n\r\n{Link(1)}\r\n";
+
+            var parsed = BandcampImapMailboxReader.ToMailboxMessage(System.Text.Encoding.ASCII.GetBytes(raw));
+
+            Assert.Equal("noreply@bandcamp.com", parsed.FromAddress);
+            Assert.Equal("Caf\u00e9 Records", parsed.FromName);
+        }
+
         [Fact]
         public void StrictSender_AcceptsOneBandcampMailbox()
         {
@@ -320,6 +358,36 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
             Assert.Equal(new[] { "Older Album" }, second.Emails.Select(e => e.EmailTitle));
             Assert.Equal(2, calls); // the bad message is not fetched or parsed again
             Assert.Equal(0, second.Fetched);
+        }
+
+        [Fact]
+        public async Task OnlyFlagged_ChecksTheFlagsItself_WhenTheServerIgnoresFlaggedSearch()
+        {
+            _server.IgnoreFlaggedSearch = true;
+            SeedInbox();
+            _server.Inbox.Single(m => m.Uid == 11).Flags.Add("\\Flagged");
+
+            var result = await _reader.ReadDownloadEmailsAsync(Query(onlyFlagged: true));
+
+            Assert.Equal(new[] { "Older Album" }, result.Emails.Select(e => e.EmailTitle));
+            Assert.False(BodyFetched(_server, 12));
+            foreach (var mutating in MutatingCommands)
+            {
+                Assert.DoesNotContain(mutating, _server.CommandNames);
+            }
+
+            Assert.Equal(new[] { "\\Flagged" }, _server.Inbox.Single(m => m.Uid == 11).Flags);
+            Assert.All(_server.Inbox.Where(m => m.Uid != 11), m => Assert.Empty(m.Flags));
+
+            // Starring a message later takes effect on the next sync; it was not remembered as unusable.
+            _server.Inbox.Single(m => m.Uid == 12).Flags.Add("\\Flagged");
+            result = await _reader.ReadDownloadEmailsAsync(Query(onlyFlagged: true));
+            Assert.Equal(new[] { "Label Album", "Older Album" }, result.Emails.Select(e => e.EmailTitle));
+
+            // And unstarring drops it again, even though its parsed result is cached.
+            _server.Inbox.Single(m => m.Uid == 11).Flags.Clear();
+            result = await _reader.ReadDownloadEmailsAsync(Query(onlyFlagged: true));
+            Assert.Equal(new[] { "Label Album" }, result.Emails.Select(e => e.EmailTitle));
         }
 
         [Fact]
