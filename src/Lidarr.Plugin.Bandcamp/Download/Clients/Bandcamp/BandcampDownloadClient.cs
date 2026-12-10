@@ -10,6 +10,7 @@ using NzbDrone.Common.Http;
 using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Download.Clients;
 using NzbDrone.Core.Download.Clients.Bandcamp.Session;
+using NzbDrone.Core.Exceptions;
 using NzbDrone.Core.Indexers;
 using NzbDrone.Core.Localization;
 using NzbDrone.Core.Music;
@@ -83,24 +84,35 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 throw new DownloadException("Cannot download: release has no Bandcamp album URL.");
             }
 
-            // Pre-grab auth gate: refuse at the client level (Lidarr's download-client failure
-            // and backoff) rather than enqueue an item that would fail, be blocklisted and re-searched.
-            var provider = SessionProvider;
-            BandcampSession? session;
-            try
+            // Preview streams are 128kbps previews, not the release: never queue one.
+            if (BandcampDownloadLink.IsPreviewStream(albumUrl))
             {
-                session = await provider.GetSessionAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                throw new DownloadClientUnavailableException("Unable to validate the Bandcamp session", ex);
+                _logger.Debug("Bandcamp download client: Refusing a preview stream URL");
+                throw new DownloadClientRejectedReleaseException(remoteAlbum.Release, BandcampDownloadProxy.PreviewStreamRefusal);
             }
 
-            if (session == null)
+            // An artist-enabled free download page needs no account, so it skips the session gate.
+            var provider = SessionProvider;
+            if (!BandcampDownloadLink.IsFreeDownloadPage(BandcampDownloadLink.Normalize(albumUrl)))
             {
-                _logger.Warn("Bandcamp download client: No valid Bandcamp session; refusing grab");
-                var cause = provider.State.Problem?.Description ?? "no usable session; set your email and password or a session cookie in the client settings";
-                throw new DownloadClientAuthenticationException("Bandcamp session unusable: " + cause);
+                // Pre-grab auth gate: refuse at the client level (Lidarr's download-client failure
+                // and backoff) rather than enqueue an item that would fail, be blocklisted and re-searched.
+                BandcampSession? session;
+                try
+                {
+                    session = await provider.GetSessionAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    throw new DownloadClientUnavailableException("Unable to validate the Bandcamp session", ex);
+                }
+
+                if (session == null)
+                {
+                    _logger.Warn("Bandcamp download client: No valid Bandcamp session; refusing grab");
+                    var cause = provider.State.Problem?.Description ?? "no usable session; set your email and password or a session cookie in the client settings";
+                    throw new DownloadClientAuthenticationException("Bandcamp session unusable: " + cause);
+                }
             }
 
             var title = remoteAlbum.Release.Title ?? remoteAlbum.Release.Album ?? albumUrl;

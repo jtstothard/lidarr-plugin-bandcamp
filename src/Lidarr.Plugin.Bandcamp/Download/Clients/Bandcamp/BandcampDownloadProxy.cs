@@ -21,12 +21,21 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
     /// 5. Download the archive (ZIP or single FLAC) via Lidarr's HTTP client
     /// 6. Write to temp file, then extract ZIP or move single file to output dir
     ///
+    /// Artist-enabled free downloads: an fsig-signed free download page skips phases 1–2
+    /// and runs anonymously. A public album/track page that is not in the collection is
+    /// checked once for the artist's direct free download link. Email-gated and $0
+    /// name-your-price claims are left to the fan's browser; preview streams are refused.
+    ///
     /// All logging at debug level. Fan ID only at trace level.
     /// No cookie values or auth headers are ever logged.
     /// </summary>
     public class BandcampDownloadProxy : IBandcampDownloadProxy
     {
         private const string BandcampDownloadBaseUrl = "https://bandcamp.com/download";
+
+        internal const string PreviewStreamRefusal =
+            "Bandcamp preview streams are never downloaded. The plugin only uses Bandcamp's own download page " +
+            "(purchases and artist-enabled free downloads).";
 
         private readonly BandcampApiClient _apiClient;
         private readonly BandcampHttpClient _httpClient;
@@ -86,6 +95,25 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         private async Task ExecuteDownloadCoreAsync(
             BandcampDownloadItem item, CancellationToken cancellationToken)
         {
+            var lookupUrl = BandcampDownloadLink.Normalize(item.AlbumUrl);
+
+            if (BandcampDownloadLink.IsPreviewStream(lookupUrl))
+            {
+                throw new DownloadException(PreviewStreamRefusal);
+            }
+
+            // An artist-enabled free download page is signed by Bandcamp (fsig) and served to
+            // logged-out fans: fetch it anonymously, with no session, collection or renewal.
+            if (BandcampDownloadLink.IsFreeDownloadPage(lookupUrl))
+            {
+                item.IsFreeDownload = true;
+                _logger.Debug("Bandcamp download proxy [{0}]: Using an artist-enabled free download page (no account session)",
+                    item.DownloadId);
+                await DownloadFromPageAsync(item, string.Empty, lookupUrl, null,
+                    ExtractFormatFragment(item.AlbumUrl), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             if (item.SessionProvider == null)
             {
                 throw new DownloadException(
@@ -99,11 +127,12 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 await ExecuteFromPhase2Async(item, session, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException && !item.IsFreeDownload)
             {
                 // The session may have died after Phase 1. Renew once and retry from Phase 1,
                 // but only when renewal yields a different working session: if the same
                 // session still validates, the failure wasn't an auth failure.
+                // Free downloads are anonymous, so their failures never trigger a renewal.
                 var renewed = await item.SessionProvider.RenewAsync(cancellationToken).ConfigureAwait(false);
                 if (renewed == null || renewed.Cookies == session.Cookies)
                 {
@@ -141,7 +170,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         {
             using var observation = _apiClient.ObserveSession(session, cancellationToken);
             var requestedFormat = ExtractFormatFragment(item.AlbumUrl);
-            var lookupUrl = NormalizeUrl(StripFragment(item.AlbumUrl));
+            var lookupUrl = BandcampDownloadLink.Normalize(item.AlbumUrl);
 
             var cookies = session.Cookies;
             long? fanId = session.FanId;
@@ -155,34 +184,109 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            BandcampCollectionItem? purchase = null;
-            string downloadPageUrl;
-
-            if (IsDownloadPageUrl(lookupUrl))
+            if (BandcampDownloadLink.IsDownloadPage(lookupUrl))
             {
-                downloadPageUrl = lookupUrl; // Already normalized on line 57
                 _logger.Debug("Bandcamp download proxy [{0}]: Using indexer-provided redownload URL", item.DownloadId);
+                await DownloadFromPageAsync(item, cookies, lookupUrl, null, requestedFormat, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
             }
-            else
-            {
-                purchase = await _apiClient.FindPurchaseByUrlAsync(
-                    cookies, fanId.Value, lookupUrl).ConfigureAwait(false);
 
-                if (purchase == null)
+            var purchase = await _apiClient.FindPurchaseByUrlAsync(
+                cookies, fanId.Value, lookupUrl).ConfigureAwait(false);
+
+            if (purchase == null)
+            {
+                // Not bought: the artist may give it away. Only Bandcamp's own direct free
+                // download link is used; email-gated and $0 checkout claims stay with the fan.
+                var freeDownloadPageUrl = await ResolveFreeDownloadPageAsync(item, lookupUrl).ConfigureAwait(false);
+                if (freeDownloadPageUrl == null)
                 {
                     throw new DownloadException(
                         "Failed to resolve purchase for the requested album. " +
                         "The album may not be in your Bandcamp collection.");
                 }
 
-                _logger.Debug("Bandcamp download proxy [{0}]: Found purchase — item_id={1}, type={2}",
-                    item.DownloadId, purchase.ItemId, purchase.ItemType);
-
-                downloadPageUrl = !string.IsNullOrWhiteSpace(purchase.DownloadPageUrl)
-                    ? NormalizeUrl(purchase.DownloadPageUrl!)
-                    : BuildDownloadPageUrl(purchase);
+                await DownloadFromPageAsync(item, string.Empty, freeDownloadPageUrl, null, requestedFormat, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
             }
 
+            _logger.Debug("Bandcamp download proxy [{0}]: Found purchase — item_id={1}, type={2}",
+                item.DownloadId, purchase.ItemId, purchase.ItemType);
+
+            var downloadPageUrl = !string.IsNullOrWhiteSpace(purchase.DownloadPageUrl)
+                ? NormalizeUrl(purchase.DownloadPageUrl!)
+                : BuildDownloadPageUrl(purchase);
+
+            await DownloadFromPageAsync(item, cookies, downloadPageUrl, purchase.ItemId, requestedFormat, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// For a public album/track page that is not in the collection, reads the page's own
+        /// download offer. Returns the artist's direct free download page when Bandcamp offers
+        /// one (free, no email required). Throws with a claim-it-yourself message when the
+        /// release is free but email-gated, or name-your-price with a $0 minimum: those go
+        /// through Bandcamp's email or checkout step, which the plugin never automates.
+        /// Returns null when the release is not offered free.
+        /// </summary>
+        private async Task<string?> ResolveFreeDownloadPageAsync(BandcampDownloadItem item, string releasePageUrl)
+        {
+            if (!BandcampDownloadLink.IsPublicReleasePage(releasePageUrl))
+            {
+                return null;
+            }
+
+            item.Phase = "free_download_check";
+            _logger.Debug("Bandcamp download proxy [{0}]: Not in the collection; checking the public page for a free download",
+                item.DownloadId);
+
+            var offer = await _apiClient.GetReleaseOfferAsync(releasePageUrl).ConfigureAwait(false);
+            if (offer == null)
+            {
+                return null;
+            }
+
+            if (offer.HasDirectFreeDownload)
+            {
+                item.IsFreeDownload = true;
+                _logger.Debug("Bandcamp download proxy [{0}]: Artist offers a direct free download", item.DownloadId);
+                return offer.FreeDownloadPageUrl;
+            }
+
+            if (offer.IsFree)
+            {
+                item.IsFreeDownload = true;
+                throw new DownloadException(
+                    $"The artist gives this release away free but asks for an email address first ({releasePageUrl}). " +
+                    "The plugin never submits your email: claim it in your browser, then send the download link from Bandcamp's email to Lidarr.");
+            }
+
+            if (offer.IsNameYourPriceZero)
+            {
+                item.IsFreeDownload = true;
+                throw new DownloadException(
+                    $"This release is name-your-price with a $0 minimum ({releasePageUrl}). Bandcamp delivers $0 downloads " +
+                    "through its checkout and by email, which the plugin never automates: claim it in your browser, then send the download link from Bandcamp's email to Lidarr.");
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Phases 3–6 for a download page: pick the format, resolve statdownload,
+        /// transfer the archive and extract it. <paramref name="cookies"/> is empty for
+        /// free downloads, so no account credential is sent.
+        /// </summary>
+        private async Task DownloadFromPageAsync(
+            BandcampDownloadItem item,
+            string cookies,
+            string downloadPageUrl,
+            long? purchaseItemId,
+            string? requestedFormat,
+            CancellationToken cancellationToken)
+        {
             // Phase 3: Get download page data
             item.Phase = "download_url_extraction";
             _logger.Debug("Bandcamp download proxy [{0}]: Phase 3 — Extracting download URL", item.DownloadId);
@@ -194,13 +298,16 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             if (pageData == null || pageData.DownloadItems.Count == 0)
             {
-                throw new DownloadException(
-                    $"Failed to extract download URLs from purchase page for '{item.AlbumUrl}'.");
+                // Never echo the page URL: download pages carry signed credentials.
+                throw new DownloadException(item.IsFreeDownload
+                    ? $"Bandcamp's free download page for '{item.Title}' had no downloads. The link may have expired, " +
+                      "or the artist's free downloads may be used up for now; claim it again from the release page."
+                    : $"Failed to extract download URLs from the download page for '{item.Title}'.");
             }
 
             // Find the download URL for the requested format
-            var downloadEntry = purchase != null
-                ? pageData.DownloadItems.FirstOrDefault(i => i.ItemId == purchase.ItemId) ?? pageData.DownloadItems[0]
+            var downloadEntry = purchaseItemId.HasValue
+                ? pageData.DownloadItems.FirstOrDefault(i => i.ItemId == purchaseItemId.Value) ?? pageData.DownloadItems[0]
                 : pageData.DownloadItems[0];
             var formatKey = requestedFormat ?? "flac";
 
@@ -218,7 +325,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 else
                 {
                     throw new DownloadException(
-                        $"No download URLs available for purchase '{item.AlbumUrl}'.");
+                        $"No download URLs available for '{item.Title}'.");
                 }
             }
 
@@ -649,18 +756,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             return url.Replace('\\', '/');
         }
 
-        private static bool IsDownloadPageUrl(string url)
-        {
-            return Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-                   uri.Host.EndsWith("bandcamp.com", StringComparison.OrdinalIgnoreCase) &&
-                   uri.AbsolutePath.Equals("/download", StringComparison.OrdinalIgnoreCase);
-        }
 
-        private static string StripFragment(string url)
-        {
-            var hashIndex = url.IndexOf('#');
-            return hashIndex >= 0 ? url[..hashIndex] : url;
-        }
 
         private static string? ExtractFormatFragment(string url)
         {

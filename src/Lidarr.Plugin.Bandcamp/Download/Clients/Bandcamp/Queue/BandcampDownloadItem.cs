@@ -83,6 +83,13 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         /// before a session renewal still use the renewed session.
         /// </summary>
         internal IBandcampSessionProvider? SessionProvider { get; set; }
+
+        /// <summary>
+        /// Internal: set once the proxy is handling an artist-enabled free (or $0) download.
+        /// Those requests are anonymous, so a failure is never treated as a session problem
+        /// and never triggers a login or session renewal.
+        /// </summary>
+        internal bool IsFreeDownload { get; set; }
     }
 
     /// <summary>

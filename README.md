@@ -2,9 +2,11 @@
 
 [![Build](https://github.com/jtstothard/lidarr-plugin-bandcamp/actions/workflows/build.yml/badge.svg)](https://github.com/jtstothard/lidarr-plugin-bandcamp/actions/workflows/build.yml)
 
-Bandcamp indexer and download client for Lidarr. Searches your Bandcamp collection and downloads albums you've bought.
+Bandcamp indexer and download client for Lidarr. Searches your Bandcamp collection and downloads albums you've bought, plus releases artists give away free when you hand it the link.
 
-> **This only works with music you own.** It connects to your Bandcamp account and searches your purchase history. If you haven't bought it on Bandcamp, it won't show up.
+> **Search only finds music you own.** It connects to your Bandcamp account and searches your purchase history. Free downloads don't enter your collection, so you send those to Lidarr yourself: see [Free and name-your-price downloads](#free-and-name-your-price-downloads).
+
+**Boundary:** the plugin only downloads what Bandcamp's own download page gives you: your purchases, and releases the artist offers as a free download. It never captures 128kbps preview streams, never works around a price or email gate, and never gives an artist your email address. Bandcamp's Acceptable Use Policy prohibits automated scraping; the plugin keeps to user-initiated, rate-limited requests (one every 2 seconds) and stops at Bandcamp's challenge pages, but how Bandcamp treats automated access to your account is a risk you take on.
 
 ## Requirements
 
@@ -124,9 +126,41 @@ No fixed cookie lifetime is assumed. If Bandcamp positively signs the session ou
 
 Lidarr picks the best one based on your quality profile.
 
+## Free and name-your-price downloads
+
+Artists can give a release away (a **Free Download** button) or set name-your-price with a $0 minimum. Bandcamp doesn't add those to your collection, so search can't see them. Claim the release yourself, then push the link to Lidarr. It downloads through Bandcamp's normal download page in your chosen format and imports like a purchase.
+
+| What the release page shows | What you push |
+|---|---|
+| **Free Download**, no email asked | The album page URL (`https://artist.bandcamp.com/album/…`), or the download page the button opens (`https://bandcamp.com/download?fsig=…`) |
+| **Free Download**, asks for your email | The link from Bandcamp's email, after you enter your email in your browser |
+| **Name your price**, you enter $0 | The link from Bandcamp's email, after you check out at $0 in your browser |
+
+How each one runs:
+
+- **Free download page links** (`fsig=` in the URL) are fetched without your account, the way Bandcamp serves them to logged-out fans. They don't need a working session, and a failure never triggers a login.
+- **Album page URLs** go through your collection first, then one request to the public page. If the artist offers a direct free download, the plugin uses it. If the release needs an email or a $0 checkout, the grab fails with a message saying so, and the plugin submits nothing on your behalf.
+- **Other download page links** (no `fsig=`, which may include links from Bandcamp's email) download through your session, like a purchase.
+
+Push with Lidarr's release push API. The album must already be in Lidarr and wanted, and the title must parse as `Artist - Album`. Add `#format=…` to choose a format (`flac`, `mp3-320`, `mp3-v0`, `alac`, `wav`, `aiff-lossless`, `vorbis`, `aac-hi`; default `flac`) and put the matching quality in the title so your profile accepts it:
+
+```bash
+curl -X POST "http://localhost:8686/api/v1/release/push" \
+  -H "X-Api-Key: $LIDARR_API_KEY" -H "Content-Type: application/json" \
+  -d '{
+        "title": "Artist - Album [FLAC]",
+        "downloadUrl": "https://artist.bandcamp.com/album/album#format=flac",
+        "protocol": "Bandcamp",
+        "downloadClient": "Bandcamp",
+        "publishDate": "2026-12-10T00:00:00Z"
+      }'
+```
+
+Free download links are signed by Bandcamp and expire. If a grab says the link expired or the page had no downloads, claim it again. The artist's monthly free-download allowance can also run out. Lidarr logs pushed links at Info level; a free link only grants that one free download.
+
 ## Limitations
 
-- Only downloads albums you've bought on Bandcamp. No public search.
+- Search only finds albums you've bought on Bandcamp. No public search, and no automatic discovery of free releases.
 - Shared search uses the selected owner's current session. Legacy independent search still needs its own pasted identity.
 - Login can't get past a Bandcamp captcha. Paste a cookie instead.
 - Searches your collection, not the full Bandcamp catalog.
@@ -140,7 +174,7 @@ You need the nightly branch, not stable. Go to Settings → General → change b
 Check the Bandcamp health warning on System → Status and follow the matching step in [Download client sign-in](#download-client-sign-in).
 
 **Search returns nothing**
-Check that you actually bought the album on Bandcamp. Also make sure the Bandcamp protocol is enabled in your Delay Profile (Settings → Profiles → Delay Profiles).
+Check that you actually bought the album on Bandcamp. Free and $0 downloads never show up in search; push them instead (see [Free and name-your-price downloads](#free-and-name-your-price-downloads)). Also make sure the Bandcamp protocol is enabled in your Delay Profile (Settings → Profiles → Delay Profiles).
 
 ## Contributing
 
