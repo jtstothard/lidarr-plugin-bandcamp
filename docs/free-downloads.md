@@ -62,8 +62,12 @@ One anonymous GET each of a public free track page and the free download page it
 Lidarr already has an entry point: `POST /api/v1/release/push` with `protocol: "Bandcamp"` reaches
 `BandcampDownloadClient.Download`. No new UI or command is needed.
 
-Unverified: whether a freshly emailed claim link downloads anonymously before it expires. It doesn't need to,
-because it goes through the session, but a fresh sample would confirm the session path end to end.
+Fresh emailed link (a $0 name-your-price claim with `require_email_0`, emailed 2026-12-10):
+`https://bandcamp.com/download?from=email&id=<10>&payment_id=<10>&sig=<32>&type=track`. The link is now
+`https`; the 2022 ones were `http`. Fetched anonymously, the page listed all 8 formats with
+`payment_type: "email"`, and statdownload answered `result: ok` with a `download_url`. So a fresh emailed link
+works without an account, and only aged ones need it. The session route handles both. The session leg itself
+(identity cookie on an emailed link) is not separately exercised.
 
 ## Phase 2: discovery assessment (deferred)
 
