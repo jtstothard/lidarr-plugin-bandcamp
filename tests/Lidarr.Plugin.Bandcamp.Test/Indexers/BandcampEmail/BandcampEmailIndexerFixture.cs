@@ -279,14 +279,153 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         }
 
         [Fact]
-        public async Task Plain403_IsTreatedAsPushback()
+        public async Task Plain403_CountsAgainstThatClaimOnly_NotEveryPageRead()
+        {
+            _settings.PageReadsPerSync = 5;
+            _emails = new() { Email(1, daysAgo: 1), Email(2, daysAgo: 2) };
+            _pages[Link(1)] = r => new HttpResponse(r, new HttpHeader(), "forbidden", HttpStatusCode.Forbidden);
+            Page(2, "Artist", "Second");
+
+            var release = Assert.Single(await _subject.FetchRecent());
+
+            Assert.Equal("Artist - Second [WEB] [FLAC]", release.Title);
+            Assert.Null(_cache.PausedUntilUtc);
+            Assert.False(_cache.CanAttempt(_emails[0].PaymentKey, _now.AddHours(23)));
+            Assert.Contains("answered HTTP 403", Logs);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.NotFound)]
+        [InlineData(HttpStatusCode.Gone)]
+        [InlineData(HttpStatusCode.Forbidden)]
+        public async Task LinkThatKeepsAnsweringAHardError_IsGivenUp(HttpStatusCode status)
         {
             _emails = new() { Email(1) };
-            _pages[Link(1)] = r => new HttpResponse(r, new HttpHeader(), "forbidden", HttpStatusCode.Forbidden);
+            _pages[Link(1)] = r => new HttpResponse(r, new HttpHeader(), "gone", status);
+
+            // An RSS sync every 10 minutes for 30 days.
+            for (var i = 0; i < 24 * 30 * 6; i++)
+            {
+                await _subject.FetchRecent();
+                _now += TimeSpan.FromMinutes(10);
+            }
+
+            Assert.True(_cache.IsGivenUp(_emails[0].PaymentKey));
+            Assert.Equal(BandcampEmailReleaseCache.MaxUnusableReads, _requests.Count);
+            Assert.Null(_cache.PausedUntilUtc);
+            Assert.Contains("giving up", Logs);
+        }
+
+        [Fact]
+        public async Task ServerError_IsStillRetriedWithBackOff_NotGivenUp()
+        {
+            _emails = new() { Email(1) };
+            _pages[Link(1)] = r => new HttpResponse(r, new HttpHeader(), "oops", HttpStatusCode.ServiceUnavailable);
+
+            for (var i = 0; i < 6; i++)
+            {
+                await _subject.FetchRecent();
+                _now += TimeSpan.FromHours(25);
+            }
+
+            Assert.False(_cache.IsGivenUp(_emails[0].PaymentKey));
+            Assert.Equal(6, _requests.Count);
+            Assert.Null(_cache.PausedUntilUtc);
+        }
+
+        [Theory]
+        [InlineData("99999999999")]
+        [InlineData("Fri, 31 Dec 9999 23:59:59 GMT")]
+        public async Task FarFutureRetryAfter_PausesAtMostADay(string retryAfter)
+        {
+            _emails = new() { Email(1) };
+            _pages[Link(1)] = r =>
+            {
+                var headers = new HttpHeader();
+                headers.Add("Retry-After", retryAfter);
+                return new HttpResponse(r, headers, "slow down", (HttpStatusCode)429);
+            };
 
             Assert.Empty(await _subject.FetchRecent());
 
             Assert.NotNull(_cache.PausedUntilUtc);
+            Assert.True(_cache.PausedUntilUtc <= _now.AddHours(24), $"paused until {_cache.PausedUntilUtc:O}");
+            Assert.True(_cache.PausedUntilUtc >= _now.AddHours(23));
+        }
+
+        /// <summary>Fails the first sync's read while the second sync sits between its first look and the in-flight guard.</summary>
+        private sealed class InterleavingCache : IBandcampEmailReleaseCache
+        {
+            private readonly BandcampEmailReleaseCache _inner;
+            private int _begins;
+
+            public InterleavingCache(BandcampEmailReleaseCache inner) => _inner = inner;
+
+            public Action? OnSecondBegin { get; set; }
+
+            public BandcampEmailRelease? GetResolved(string k) => _inner.GetResolved(k);
+            public bool CanAttempt(string k, DateTime now) => _inner.CanAttempt(k, now);
+            public bool IsGivenUp(string k) => _inner.IsGivenUp(k);
+            public void StoreResolved(string k, BandcampEmailRelease r) => _inner.StoreResolved(k, r);
+            public DateTime StoreFailure(string k, DateTime now, bool unusablePage = false) => _inner.StoreFailure(k, now, unusablePage);
+            public DateTime? PausedUntilUtc => _inner.PausedUntilUtc;
+            public void Pause(DateTime until) => _inner.Pause(until);
+            public bool TryTakeRead(DateTime now, int budget) => _inner.TryTakeRead(now, budget);
+            public void EndRead(string k) => _inner.EndRead(k);
+            public bool FirstReport(string k, string r) => _inner.FirstReport(k, r);
+
+            public bool TryBeginRead(string k)
+            {
+                if (Interlocked.Increment(ref _begins) == 2)
+                {
+                    OnSecondBegin?.Invoke();
+                }
+
+                return _inner.TryBeginRead(k);
+            }
+        }
+
+        [Fact]
+        public async Task PageThatJustFailed_IsNotReadAgainByAnOverlappingSync()
+        {
+            _settings.PageReadsPerSync = 5;
+            _emails = new() { Email(1) };
+            var requests = 0;
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var slow = new Mock<IHttpClient>();
+            slow.Setup(h => h.ExecuteAsync(It.IsAny<HttpRequest>())).Returns(async (HttpRequest request) =>
+            {
+                if (Interlocked.Increment(ref requests) == 1)
+                {
+                    await gate.Task;
+                }
+
+                return new HttpResponse(request, new HttpHeader(), "oops", HttpStatusCode.InternalServerError);
+            });
+            var logger = _logFactory.GetLogger("bandcamp-email-test");
+            var cache = new InterleavingCache(_cache);
+            var subject = new BandcampEmailIndexer(slow.Object, new BandcampApiClient(new BandcampHttpClient(slow.Object, logger), logger), _mailbox.Object,
+                cache, _sessions.Object, _status.Object, Mock.Of<IConfigService>(), Mock.Of<IParsingService>(), logger)
+            {
+                Definition = _subject.Definition,
+                Clock = () => _now
+            };
+
+            await Task.Run(async () =>
+            {
+                var first = subject.BuildReleasesAsync(_emails, _now);
+                cache.OnSecondBegin = () =>
+                {
+                    // The second sync passed its first look; now the first sync's read fails and ends.
+                    gate.SetResult();
+                    Assert.True(first.Wait(TimeSpan.FromSeconds(5)));
+                };
+                var second = subject.BuildReleasesAsync(_emails, _now);
+                await Task.WhenAll(first, second);
+            });
+
+            Assert.Equal(1, requests);
+            Assert.False(_cache.CanAttempt(_emails[0].PaymentKey, _now));
         }
 
         [Fact]
@@ -389,6 +528,30 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         }
 
         /// <summary>
+        /// Lidarr's album lookup for one artist with <paramref name="lidarrAlbum"/> and one other album.
+        /// <c>FindByTitle</c> follows Lidarr's AlbumRepository: clean titles, falling back to the raw
+        /// title when cleaning leaves nothing; the inexact match is Lidarr's own.
+        /// </summary>
+        private NzbDrone.Core.Music.AlbumService AlbumService(string lidarrAlbum)
+        {
+            var albums = new System.Collections.Generic.List<NzbDrone.Core.Music.Album>
+            {
+                new() { Id = 1, Title = lidarrAlbum, CleanTitle = NzbDrone.Core.Parser.Parser.CleanArtistName(lidarrAlbum), ArtistMetadataId = 7 },
+                new() { Id = 2, Title = "Another Record", CleanTitle = NzbDrone.Core.Parser.Parser.CleanArtistName("Another Record"), ArtistMetadataId = 7 }
+            };
+            var repository = new Mock<NzbDrone.Core.Music.IAlbumRepository>();
+            repository.Setup(r => r.GetAlbumsByArtistMetadataId(7)).Returns(albums);
+            repository.Setup(r => r.FindByTitle(7, It.IsAny<string>())).Returns((int _, string t) =>
+            {
+                var clean = NzbDrone.Core.Parser.Parser.CleanArtistName(t);
+                clean = string.IsNullOrEmpty(clean) ? t : clean;
+                return albums.Where(a => a.CleanTitle == clean || a.Title == t).SingleOrDefault()!;
+            });
+            return new NzbDrone.Core.Music.AlbumService(repository.Object, Mock.Of<NzbDrone.Core.Messaging.Events.IEventAggregator>(),
+                Mock.Of<NzbDrone.Core.MediaFiles.IMediaFileService>(), _logFactory.GetLogger("albums"));
+        }
+
+        /// <summary>
         /// Stripping brackets against keeping them, through Lidarr's own parser and album matcher
         /// (exact title, then its inexact scoring), for the albums Lidarr would know.
         /// </summary>
@@ -399,17 +562,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         [InlineData("Songs [Deluxe Edition]", "Songs (Deluxe Edition)", true, false)]
         public void StrippedBrackets_MatchLidarrsAlbumsAtLeastAsWellAsKeptOnes(string bandcampTitle, string lidarrAlbum, bool strippedMatches, bool keptMatches)
         {
-            var albums = new System.Collections.Generic.List<NzbDrone.Core.Music.Album>
-            {
-                new() { Id = 1, Title = lidarrAlbum, CleanTitle = NzbDrone.Core.Parser.Parser.CleanArtistName(lidarrAlbum), ArtistMetadataId = 7 },
-                new() { Id = 2, Title = "Another Record", CleanTitle = NzbDrone.Core.Parser.Parser.CleanArtistName("Another Record"), ArtistMetadataId = 7 }
-            };
-            var repository = new Mock<NzbDrone.Core.Music.IAlbumRepository>();
-            repository.Setup(r => r.GetAlbumsByArtistMetadataId(7)).Returns(albums);
-            repository.Setup(r => r.FindByTitle(7, It.IsAny<string>())).Returns((int _, string t) =>
-                albums.FirstOrDefault(a => a.CleanTitle == NzbDrone.Core.Parser.Parser.CleanArtistName(t) || a.Title == t)!);
-            var service = new NzbDrone.Core.Music.AlbumService(repository.Object, Mock.Of<NzbDrone.Core.Messaging.Events.IEventAggregator>(),
-                Mock.Of<NzbDrone.Core.MediaFiles.IMediaFileService>(), _logFactory.GetLogger("albums"));
+            var service = AlbumService(lidarrAlbum);
 
             bool Matches(string title)
             {
@@ -426,11 +579,17 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         }
 
         [Fact]
-        public void TitleOfOnlyBrackets_KeepsItsBrackets()
+        public void TitleOfOnlyBrackets_IsNotOffered_SinceLidarrCannotMatchItInAnyForm()
         {
-            var release = BandcampEmailIndexer.ToReleaseInfo(Email(1), new BandcampEmailRelease { Artist = "Sigur Rós", Title = "( )" }, "flac");
+            // Kept as is, Lidarr's parser reads the album as "(", which matches no album named "( )".
+            var kept = NzbDrone.Core.Indexers.Bandcamp.BandcampIndexer.BuildReleaseTitle("Sigur Ros", "( )", "FLAC");
+            Assert.Equal("(", NzbDrone.Core.Parser.Parser.ParseAlbumTitle(kept).AlbumTitle);
+            Assert.Null(AlbumService("( )").FindByTitle(7, "(") ?? AlbumService("( )").FindByTitleInexact(7, "("));
 
-            Assert.Equal("Sigur Rós - ( ) [WEB] [FLAC]", release!.Title);
+            var release = BandcampEmailIndexer.TryBuildRelease(Email(1), new BandcampEmailRelease { Artist = "Sigur Ros", Title = "( )" }, "flac", out var reason);
+
+            Assert.Null(release);
+            Assert.Contains("only brackets", reason);
         }
 
         public static TheoryData<BandcampEmailFormat, string> FormatQualities() => new()

@@ -29,8 +29,8 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
     /// Bandcamp is contacted only for one anonymous read of each new email's download page (for the
     /// real artist and title: label emails name the label). Reads are capped per sync and shared by
     /// overlapping syncs, never run twice at once for one claim, remembered for the process lifetime,
-    /// paused after a challenge, 403 or 429 (and while any account session waits out a rate limit),
-    /// and given up after repeated unusable pages. The plugin never submits an email address and never
+    /// paused after a challenge or 429 (and while any account session waits out a rate limit), and
+    /// given up after repeated unusable pages (no release data, or HTTP 403, 404 or 410). The plugin never submits an email address and never
     /// touches checkout.
     /// </summary>
     public class BandcampEmailIndexer : HttpIndexerBase<BandcampEmailIndexerSettings>
@@ -167,10 +167,18 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
 
                     try
                     {
-                        // Another sync may have finished this claim between the first look and the guard.
+                        // Another sync may have finished this claim between the first look and the guard:
+                        // resolved it, or failed it (backed off, given up or paused). Look again under the guard.
                         release = _cache.GetResolved(email.PaymentKey);
                         if (release == null)
                         {
+                            if (_cache.IsGivenUp(email.PaymentKey) || !_cache.CanAttempt(email.PaymentKey, nowUtc) ||
+                                PausedUntil(nowUtc) != null)
+                            {
+                                deferred++;
+                                continue;
+                            }
+
                             if (!_cache.TryTakeRead(nowUtc, budget))
                             {
                                 deferred++;
@@ -291,6 +299,12 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
                 _logger.Warn("Bandcamp email: {0} Page reads paused until {1:u}; nothing is retried before then", ex.Message, until);
                 return null;
             }
+            catch (BandcampPageUnavailableException ex) when (ex.Gone)
+            {
+                // Refused or missing for this link only (an expired or revoked claim): counts toward giving up.
+                Unusable(email, nowUtc, label, $"answered HTTP {ex.StatusCode}");
+                return null;
+            }
             catch (Exception ex) when (ex is DownloadException or System.IO.IOException)
             {
                 // Our own exception messages never carry URLs, cookies or bodies.
@@ -306,7 +320,7 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
             var retry = _cache.StoreFailure(email.PaymentKey, nowUtc, unusablePage: true);
             if (retry == DateTime.MaxValue)
             {
-                _logger.Info("Bandcamp email: the download page for {0} {1} {2} times; giving up on this email",
+                _logger.Info("Bandcamp email: the download page for {0} {1}; {2} unusable reads, giving up on this email",
                     label, what, BandcampEmailReleaseCache.MaxUnusableReads);
             }
             else
@@ -334,11 +348,15 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
                 return null;
             }
 
-            var artist = StripBracketsOrKeep(BandcampIndexer.NormalizeReleaseComponent(release.Artist));
-            var album = StripBracketsOrKeep(BandcampIndexer.NormalizeAlbumTitle(artist, release.Title));
+            var artist = StripBrackets(BandcampIndexer.NormalizeReleaseComponent(release.Artist));
+            var album = StripBrackets(BandcampIndexer.NormalizeAlbumTitle(artist, release.Title));
             if (artist.Length == 0 || album.Length == 0)
             {
-                skipReason = "the download page gave no usable artist or title";
+                // A name of nothing but brackets ("( )") parses in Lidarr as "(" and matches no album in any
+                // form, so it is not offered; grab such a release by hand.
+                skipReason = string.IsNullOrWhiteSpace(release.Artist) || string.IsNullOrWhiteSpace(release.Title)
+                    ? "the download page gave no usable artist or title"
+                    : "its artist or title is only brackets, which Lidarr's title parser cannot read; grab it by hand";
                 return null;
             }
 
@@ -369,13 +387,6 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
         {
             var stripped = Regex.Replace(value, @"[\(\)\[\]\{\}]", " ", RegexOptions.None, TimeSpan.FromSeconds(1));
             return Regex.Replace(stripped, @"\s+", " ", RegexOptions.None, TimeSpan.FromSeconds(1)).Trim();
-        }
-
-        /// <summary>A name that is nothing but brackets ("( )") keeps them rather than becoming empty.</summary>
-        private static string StripBracketsOrKeep(string value)
-        {
-            var stripped = StripBrackets(value);
-            return stripped.Length > 0 ? stripped : value.Trim();
         }
 
         private static DateTime Max(DateTime a, DateTime b) => a > b ? a : b;

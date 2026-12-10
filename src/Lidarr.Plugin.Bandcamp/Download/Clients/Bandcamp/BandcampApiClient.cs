@@ -380,10 +380,11 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         /// for the release's real artist and title (<c>digital_items[0]</c>) and format sizes. One
         /// anonymous, rate-limited GET of the page the fan's own email links to: no account cookie, no
         /// statdownload, no file. HTTP errors are read rather than thrown, so a Fastly challenge served
-        /// with 403 is still recognised: a challenge page, 403 or 429 throws
+        /// with 403 is still recognised: a challenge page or 429 throws
         /// <see cref="BandcampPageUnavailableException"/> with <see cref="BandcampPageUnavailableException.Challenged"/>
-        /// set (and Bandcamp's Retry-After, if any), so the caller stops reading pages for a while. The
-        /// plugin never solves challenges.
+        /// set (and Bandcamp's Retry-After, if any), so the caller stops reading pages for a while. Any
+        /// other error status throws it unchallenged with the status, so a plain 403, 404 or 410 counts
+        /// against that one link only. The plugin never solves challenges.
         /// </summary>
         /// <returns>The parsed page, or null when the page carries no download data.</returns>
         public async Task<BandcampDownloadPageData?> GetEmailedDownloadPageAsync(string emailedLink)
@@ -407,16 +408,17 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                     "Bandcamp answered with a browser challenge page instead of the download page.", challenged: true, RetryAfter(response));
             }
 
-            if (status == 429 || status == 403)
+            if (status == 429)
             {
                 throw new BandcampPageUnavailableException(
-                    $"Bandcamp refused the request (HTTP {status}).", challenged: true, RetryAfter(response));
+                    "Bandcamp asked for fewer requests (HTTP 429).", challenged: true, RetryAfter(response), status);
             }
 
             if (status < 200 || status >= 300)
             {
+                // A plain 403 (no challenge body), 404 or 410 is about this link, not about every request.
                 throw new BandcampPageUnavailableException(
-                    $"Bandcamp answered HTTP {status} for the download page.", challenged: false);
+                    $"Bandcamp answered HTTP {status} for the download page.", challenged: false, statusCode: status);
             }
 
             return ParseDownloadPageContent(content);
@@ -1159,18 +1161,27 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
     /// <summary>
     /// A page read was refused or challenged. <see cref="Challenged"/> means Bandcamp is pushing back
-    /// (Fastly challenge, HTTP 403 or 429), so callers must stop reading pages for a while.
+    /// on every request (a Fastly challenge page or HTTP 429), so callers must stop reading pages for a
+    /// while. <see cref="Gone"/> means Bandcamp refused this one page for good (HTTP 403, 404 or 410
+    /// without a challenge): an expired or revoked link, not a reason to stop reading other pages.
     /// </summary>
     public class BandcampPageUnavailableException : DownloadException
     {
-        public BandcampPageUnavailableException(string message, bool challenged, string? retryAfter = null)
+        public BandcampPageUnavailableException(string message, bool challenged, string? retryAfter = null, int? statusCode = null)
             : base(message)
         {
             Challenged = challenged;
             RetryAfter = retryAfter;
+            StatusCode = statusCode;
         }
 
         public bool Challenged { get; }
+
+        /// <summary>The HTTP status Bandcamp answered with, when the read got an answer.</summary>
+        public int? StatusCode { get; }
+
+        /// <summary>This page is refused or missing (403, 404, 410) and no challenge was served.</summary>
+        public bool Gone => !Challenged && StatusCode is 403 or 404 or 410;
 
         /// <summary>Bandcamp's Retry-After header value, when it sent one.</summary>
         public string? RetryAfter { get; }

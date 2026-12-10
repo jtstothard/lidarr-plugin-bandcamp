@@ -56,12 +56,53 @@ public class BandcampConsumerRateLimitFixture
     }
 
     [Theory]
+    [InlineData("99999999999")]
+    [InlineData("Fri, 31 Dec 9999 23:59:59 GMT")]
+    [InlineData("Thu, 01 Jan 2032 00:00:00 GMT")]
+    public async Task DownloadClientSession_FarFutureRetryAfter_IsCappedAtADay(string retryAfter)
+    {
+        var now = new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc);
+        var transport = new Mock<IHttpClient>();
+        transport.Setup(h => h.ExecuteAsync(It.IsAny<HttpRequest>())).ReturnsAsync((HttpRequest request) =>
+            new HttpResponse(request, new HttpHeader(), "var pagedata = {\"fan_id\":123};", HttpStatusCode.OK));
+        var logger = LogManager.GetCurrentClassLogger();
+        var api = new BandcampApiClient(new BandcampHttpClient(transport.Object, logger), logger);
+        var owner = new BandcampSessionProvider(7, new BandcampDownloadSettings { Cookies = "identity=prior" }, api, logger, () => now);
+        var session = (await owner.GetSessionAsync())!;
+
+        session.ReportRateLimit(retryAfter);
+
+        Assert.Equal(now.AddHours(24), owner.RateLimitedUntilUtc);
+        now = now.AddHours(24);
+        Assert.True(session.CanRequest());
+    }
+
+    [Theory]
+    [InlineData("99999999999", 86400)]
+    [InlineData("86400", 86400)]
+    [InlineData("86399", 86399)]
+    [InlineData("120", 120)]
+    [InlineData("0", 1)]
+    [InlineData("Fri, 31 Dec 9999 23:59:59 GMT", 86400)]
+    [InlineData("Sun, 15 Nov 2026 12:02:00 GMT", 120)]
+    [InlineData("Sat, 14 Nov 2026 12:00:00 GMT", 1)]
+    [InlineData("nonsense", 300)]
+    public void RetryAfter_IsCappedAtADay(string retryAfter, int seconds)
+    {
+        var now = new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(now.AddSeconds(seconds), BandcampRetryAfter.UntilUtc(retryAfter, now));
+    }
+
+    [Theory]
     [InlineData(false, "120", 120)]
     [InlineData(false, "Sat, 14 Nov 2026 12:02:00 GMT", 120)]
     [InlineData(false, "invalid", 300)]
     [InlineData(true, "120", 120)]
     [InlineData(true, "Sat, 14 Nov 2026 12:02:00 GMT", 120)]
     [InlineData(true, "invalid", 300)]
+    // A huge Retry-After is capped at a day instead of stopping the account's requests for good.
+    [InlineData(false, "99999999999", 86400)]
+    [InlineData(true, "99999999999", 86400)]
     public async Task CollectionAndFile429BlockBothConsumersWithoutLoginAndRecoverWhenDue(bool file, string retryAfter, int waitSeconds)
     {
         var now = new DateTime(2026, 11, 14, 12, 0, 0, DateTimeKind.Utc);
