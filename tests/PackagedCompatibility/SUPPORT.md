@@ -68,7 +68,11 @@ The `email` scenario runs the packaged DLL against each runtime and checks:
 - Lidarr's own container scan (`AutoAddServices` over the plugin assembly, with Lidarr's DryIoc rules)
   registers no service type from the merged libraries, registers the indexer, mailbox reader and
   release cache, and resolves the cache as a singleton;
-- Lidarr's `SchemaBuilder` builds the settings schema (field order, masked username and password,
+- the same scan registers `BandcampBlocklist` as an `IBlocklistForProtocol` (Lidarr ships one only for
+  torrent and usenet); the container composes the runtime's own `BlocklistService` with it, and that
+  service blocklists a failed Bandcamp grab (a `DownloadFailedEvent` carrying grab-history data) and
+  rejects the same release on the next sync while letting a later claim through;
+- Lidarr's `SchemaBuilder` builds the settings schema (field order including **Only Starred Emails**, masked username and password,
   2 encryption and 8 format options) and reads changed values back with `ReadFromSchema`;
 - the indexer, built from that runtime's types, passes `Test()` and `FetchRecent()` turns one synthetic
   email into `Probe Artist - Probe Album [WEB] [FLAC]` through a loopback TLS IMAP server

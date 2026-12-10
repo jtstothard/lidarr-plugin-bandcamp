@@ -301,17 +301,18 @@ namespace NzbDrone.Core.Indexers.Bandcamp
                     continue;
                 }
 
-                releases.Add(ToReleaseInfo(item, format.Key, size, albumDurationSeconds, expectedTrackCounts));
+                releases.Add(ToReleaseInfo(item, format.Key, size, albumDurationSeconds, expectedTrackCounts, downloadItem.DownloadSizes));
             }
 
             return releases;
         }
 
-        private ReleaseInfo ToReleaseInfo(BandcampCollectionItem item, string formatKey, long size, double? albumDurationSeconds, HashSet<int>? expectedTrackCounts = null)
+        private ReleaseInfo ToReleaseInfo(BandcampCollectionItem item, string formatKey, long size, double? albumDurationSeconds, HashSet<int>? expectedTrackCounts = null,
+            IReadOnlyDictionary<string, long>? formatSizes = null)
         {
             var artistName = item.BandName ?? "Unknown Artist";
             var albumTitle = item.Title ?? "Unknown Album";
-            var formatLabel = FormatLabel(formatKey, size, albumDurationSeconds);
+            var formatLabel = FormatLabel(formatKey, size, albumDurationSeconds, formatSizes);
             var title = BuildReleaseTitle(artistName, albumTitle, formatLabel, item.TrackCount, expectedTrackCounts);
             var publishDate = ParsePublishDate(item.ReleaseDate);
             var downloadUrl = AddFormatFragment(item.DownloadPageUrl!, formatKey);
@@ -570,25 +571,41 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             return albumTitle;
         }
 
-        internal static string FormatLabel(string formatKey, long size, double? albumDurationSeconds)
+        /// <summary>The Vorbis label when no bitrate can be worked out; Lidarr parses it as Unknown quality.</summary>
+        internal const string UnknownVorbisLabel = "OGG Vorbis";
+
+        /// <summary>
+        /// The quality tag in a release title, chosen so Lidarr's <c>QualityParser</c> reads the right
+        /// quality: AIFF is uncompressed PCM (Lidarr's WAV quality; a bare "AIFF" would fall through to
+        /// the [WEB] default of MP3-320), and Vorbis needs a bitrate, from the album duration or, without
+        /// one, estimated against the constant-bitrate MP3 320 download of the same release.
+        /// </summary>
+        internal static string FormatLabel(string formatKey, long size, double? albumDurationSeconds, IReadOnlyDictionary<string, long>? formatSizes = null)
         {
             return formatKey switch
             {
                 "mp3-v0" => "MP3 VBR V0",
                 "mp3-320" => "MP3 320",
-                "vorbis" or "ogg-vorbis" => InferVorbisLabel(size, albumDurationSeconds),
+                "vorbis" or "ogg-vorbis" => InferVorbisLabel(size, albumDurationSeconds ?? DurationFromMp3320(formatSizes)),
                 "aac-hi" => "AAC",
-                "aiff-lossless" or "aiff" => "AIFF",
+                "aiff-lossless" or "aiff" => "AIFF PCM",
                 _ => formatKey.Replace('-', ' ').ToUpperInvariant()
             };
+        }
+
+        private static double? DurationFromMp3320(IReadOnlyDictionary<string, long>? formatSizes)
+        {
+            return formatSizes != null && formatSizes.TryGetValue("mp3-320", out var bytes) && bytes > 0
+                ? bytes * 8d / 320_000d
+                : null;
         }
 
         private static string InferVorbisLabel(long sizeBytes, double? albumDurationSeconds)
         {
             var bitrate = InferBitrateKbps(sizeBytes, albumDurationSeconds);
-            if (bitrate == null)
+            if (bitrate is null or < 64 or > 1000)
             {
-                return "OGG Vorbis";
+                return UnknownVorbisLabel;
             }
 
             return bitrate.Value switch

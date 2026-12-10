@@ -107,13 +107,16 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
         [FieldDefinition(5, Label = "Folder", Type = FieldType.Textbox, HelpText = "Where the emails land. Gmail users who archive or filter them can use [Gmail]/All Mail.")]
         public string Folder { get; set; }
 
-        [FieldDefinition(6, Label = "Look Back", Type = FieldType.Number, Unit = "days", HelpText = "Only emails from this many days back are read, so old claims don't flood RSS. Older emailed links may also have expired.")]
+        [FieldDefinition(6, Label = "Only Starred Emails", Type = FieldType.Checkbox, HelpText = "Off: every Bandcamp download email in the folder counts, so anyone who knows your address could make Bandcamp send you a release that Lidarr then grabs. On: only emails you starred (flagged) count. The plugin only reads the star; it never sets it.")]
+        public bool OnlyFlagged { get; set; }
+
+        [FieldDefinition(7, Label = "Look Back", Type = FieldType.Number, Unit = "days", HelpText = "Only emails from this many days back are read, so old claims don't flood RSS. Older emailed links may also have expired.")]
         public int LookbackDays { get; set; }
 
-        [FieldDefinition(7, Label = "Format", Type = FieldType.Select, SelectOptions = typeof(BandcampEmailFormat), HelpText = "The format each emailed release is offered and downloaded in. The release title carries the matching quality, so pick one your quality profile accepts.")]
+        [FieldDefinition(8, Label = "Format", Type = FieldType.Select, SelectOptions = typeof(BandcampEmailFormat), HelpText = "The format each emailed release is offered and downloaded in. The release title carries the matching quality, so pick one your quality profile accepts.")]
         public int Format { get; set; }
 
-        [FieldDefinition(8, Label = "Page Reads Per Sync", Type = FieldType.Number, Advanced = true, HelpText = "Each new email costs one read of its Bandcamp download page (for the release's real artist and title, since label emails name the label). This caps reads per RSS sync; the rest wait for the next sync. Results are remembered.")]
+        [FieldDefinition(9, Label = "Page Reads Per Sync", Type = FieldType.Number, Advanced = true, HelpText = "Each new email costs one read of its Bandcamp download page (for the release's real artist and title, since label emails name the label). This caps reads per RSS sync (shared by syncs that overlap); the rest wait for the next sync. Results are remembered.")]
         public int PageReadsPerSync { get; set; }
 
         // Required by IIndexerSettings; not shown. Emailed links always point at bandcamp.com.

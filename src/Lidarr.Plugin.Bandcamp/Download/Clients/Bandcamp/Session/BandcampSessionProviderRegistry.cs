@@ -27,6 +27,12 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
 
         /// <summary>Returns the provider for the definition if one exists.</summary>
         IBandcampSessionProvider? Find(int definitionId);
+
+        /// <summary>
+        /// The latest end of a Bandcamp rate limit any account session is currently waiting out, or null.
+        /// Bandcamp limits by address, so anonymous readers (the email indexer) honour it too.
+        /// </summary>
+        DateTime? RateLimitedUntilUtc() => null;
     }
 
     public class BandcampSessionProviderRegistry : IBandcampSessionProviderRegistry
@@ -149,6 +155,20 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
             if (saved?.Settings is not BandcampDownloadSettings current) return false;
             if (_providers.TryGetValue(definitionId, out var provider)) provider.UpdateSettings(current);
             return true;
+        }
+
+        public DateTime? RateLimitedUntilUtc()
+        {
+            DateTime? latest = null;
+            foreach (var provider in _providers.Values)
+            {
+                if (provider.RateLimitedUntilUtc is { } until && (latest == null || until > latest))
+                {
+                    latest = until;
+                }
+            }
+
+            return latest;
         }
 
         public IBandcampSessionProvider? Find(int definitionId)

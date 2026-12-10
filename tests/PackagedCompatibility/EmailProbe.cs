@@ -11,7 +11,10 @@ using System.Runtime.Loader;
 //  - the settings build a schema through Lidarr's own SchemaBuilder and read back from it;
 //  - the indexer is built from the runtime's types, its Test() logs in read-only, and FetchRecent()
 //    turns one synthetic email on a loopback TLS IMAP server into one release, reading the
-//    (fake) download page once, while the mailbox sees only EXAMINE and BODY.PEEK.
+//    (fake) download page once, while the mailbox sees only EXAMINE and BODY.PEEK;
+//  - Lidarr's container registers BandcampBlocklist as an IBlocklistForProtocol, injects it into the
+//    runtime's own BlocklistService, and that service then blocklists a failed Bandcamp grab and
+//    rejects the same release on the next sync (without it, Lidarr never blocklists the protocol).
 // No network beyond loopback, no credentials, no Bandcamp requests.
 static class EmailProbe
 {
@@ -43,7 +46,7 @@ static class EmailProbe
             checks.Add(leakedTypes == 0 && leakedReferences == 0 && mergedPresent);
 
             // 2. Lidarr's own container scan of the plugin assembly (Bootstrap → AutoAddServices).
-            var registrations = ContainerScan(plugin, common, context, observed);
+            var registrations = ContainerScan(plugin, core, common, context, observed);
             checks.Add(registrations);
 
             // 3. Settings through Lidarr's SchemaBuilder.
@@ -96,6 +99,7 @@ static class EmailProbe
                 "BandcampApiClient" => api,
                 "IBandcampMailboxReader" => reader,
                 "IBandcampEmailReleaseCache" => cache,
+                "IBandcampSessionProviderRegistry" => EmptyBoundary.Create(p.ParameterType),
                 "IIndexerStatusService" => EmptyBoundary.Create(p.ParameterType, (m, a) => { statusCalls.Add(m.Name); return null; }),
                 "IConfigService" or "IParsingService" => EmptyBoundary.Create(p.ParameterType),
                 "Logger" => logger,
@@ -161,7 +165,7 @@ static class EmailProbe
         }
     }
 
-    private static bool ContainerScan(Assembly plugin, Assembly common, AssemblyLoadContext context, Dictionary<string, string?> observed)
+    private static bool ContainerScan(Assembly plugin, Assembly core, Assembly common, AssemblyLoadContext context, Dictionary<string, string?> observed)
     {
         var dryIoc = context.LoadFromAssemblyName(new AssemblyName("DryIoc"));
         var rulesType = dryIoc.GetType("DryIoc.Rules", true)!;
@@ -198,12 +202,100 @@ static class EmailProbe
             observed["containerMergedServiceTypes"] = leaked.ToString();
             observed["containerRegistersEmailIndexer"] = (hasReader && hasCache && hasIndexer).ToString();
             observed["releaseCacheSingleton"] = singleton.ToString();
-            return leaked == 0 && hasReader && hasCache && hasIndexer && singleton;
+
+            var blocklist = Blocklist(core, container, interfaceMethods, resolve, observed);
+            return leaked == 0 && hasReader && hasCache && hasIndexer && singleton && blocklist;
         }
         finally
         {
             (container as IDisposable)?.Dispose();
         }
+    }
+
+    // Lidarr only blocklists protocols that have an IBlocklistForProtocol. The plugin's one must be found by
+    // the container scan, injected into the runtime's own BlocklistService, and make that service
+    // blocklist a failed grab (DownloadFailedEvent with grab-history data) and reject the same release.
+    private static bool Blocklist(Assembly core, object container, List<MethodInfo> interfaceMethods, MethodInfo resolve, Dictionary<string, string?> observed)
+    {
+        var protocolType = core.GetType("NzbDrone.Core.Blocklisting.IBlocklistForProtocol", true)!;
+        var repositoryType = core.GetType("NzbDrone.Core.Blocklisting.IBlocklistRepository", true)!;
+        var rowType = core.GetType("NzbDrone.Core.Blocklisting.Blocklist", true)!;
+        var rows = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(rowType))!;
+        var repository = EmptyBoundary.Create(repositoryType, (method, args) =>
+        {
+            switch (method.Name)
+            {
+                case "Insert":
+                    rows.Add(args![0]);
+                    return args[0];
+                case "BlocklistedByTitle":
+                    var matches = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(rowType))!;
+                    foreach (var row in rows)
+                    {
+                        if (Equals(Get(row, "ArtistId"), args![0]!.ToString()) && Get(row, "SourceTitle")!.Contains((string)args[1]!))
+                            matches.Add(row);
+                    }
+                    return matches;
+                default:
+                    throw new InvalidOperationException("Unexpected blocklist repository call: " + method.Name);
+            }
+        });
+
+        // Lidarr registers its repositories from Lidarr.Core; here the in-memory one stands in.
+        var registerInstance = container.GetType().Assembly.GetTypes()
+            .Where(t => t.FullName == "DryIoc.Registrator").SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Static))
+            .FirstOrDefault(m => m.Name == "RegisterInstance" && !m.IsGenericMethod && m.GetParameters().Length >= 3 &&
+                                 m.GetParameters()[1].ParameterType == typeof(Type) && m.GetParameters()[2].ParameterType == typeof(object));
+        if (registerInstance == null)
+            throw new InvalidOperationException("DryIoc Registrator.RegisterInstance(IRegistrator, Type, object, ...) not found");
+        registerInstance.Invoke(null, registerInstance.GetParameters().Select((p, i) => i switch
+        {
+            0 => container,
+            1 => repositoryType,
+            2 => repository,
+            _ => p.HasDefaultValue ? p.DefaultValue : null
+        }).ToArray());
+
+        object? Resolve(Type type) => resolve.Invoke(container, new[] { type, Enum.ToObject(resolve.GetParameters()[1].ParameterType, 0) });
+        var all = ((IEnumerable)Resolve(typeof(IEnumerable<>).MakeGenericType(protocolType))!).Cast<object>().ToList();
+        var bandcamp = all.SingleOrDefault(b => b.GetType().FullName == "NzbDrone.Core.Indexers.BandcampBlocklist");
+        observed["blocklistForProtocol"] = string.Join(",", all.Select(b => b.GetType().Name + ":" + Get(b, "Protocol")));
+
+        // The runtime's own BlocklistService, composed by the container (auto concrete resolution).
+        var service = Resolve(core.GetType("NzbDrone.Core.Blocklisting.BlocklistService", true)!)!;
+        var failed = Activator.CreateInstance(core.GetType("NzbDrone.Core.Download.DownloadFailedEvent", true)!)!;
+        const string title = "Probe Artist - Probe Album [WEB] [FLAC]";
+        var published = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        Set(failed, "ArtistId", 3);
+        Set(failed, "AlbumIds", new List<int> { 30 });
+        Set(failed, "SourceTitle", title);
+        Set(failed, "Message", "Bandcamp says the emailed download link has expired");
+        Set(failed, "Data", new Dictionary<string, string>
+        {
+            ["indexer"] = "Bandcamp Email",
+            ["publishedDate"] = published.ToString("s") + "Z",
+            ["size"] = "10485760",
+            ["protocol"] = "BandcampDownloadProtocol"
+        });
+        service.GetType().GetMethod("Handle", new[] { failed.GetType() })!.Invoke(service, new[] { failed });
+
+        object Offer(DateTime date)
+        {
+            var release = Activator.CreateInstance(core.GetType("NzbDrone.Core.Parser.Model.ReleaseInfo", true)!)!;
+            Set(release, "Title", title);
+            Set(release, "Indexer", "Bandcamp Email");
+            Set(release, "PublishDate", date);
+            Set(release, "DownloadProtocol", "BandcampDownloadProtocol");
+            return release;
+        }
+
+        var blocklisted = service.GetType().GetMethod("Blocklisted")!;
+        var sameRejected = (bool)blocklisted.Invoke(service, new object[] { 3, Offer(published) })!;
+        var laterClaimAllowed = !(bool)blocklisted.Invoke(service, new object[] { 3, Offer(published.AddDays(2)) })!;
+        observed["blocklistRows"] = rows.Count.ToString();
+        observed["blocklistRejectsSameRelease"] = sameRejected.ToString();
+        observed["blocklistAllowsLaterClaim"] = laterClaimAllowed.ToString();
+        return bandcamp != null && rows.Count == 1 && sameRejected && laterClaimAllowed;
     }
 
     private static bool Schema(object settings, AssemblyLoadContext context, Dictionary<string, string?> observed)
@@ -237,7 +329,7 @@ static class EmailProbe
         var roundTrip = read.Invoke(null, readArgs)!;
         observed["schemaRoundTrip"] = $"port={Get(roundTrip, "Port")},format={Get(roundTrip, "Format")},folder={Get(roundTrip, "Folder")}";
 
-        return names.SequenceEqual(new[] { "host", "port", "security", "username", "password", "folder", "lookbackDays", "format", "pageReadsPerSync" }) &&
+        return names.SequenceEqual(new[] { "host", "port", "security", "username", "password", "folder", "onlyFlagged", "lookbackDays", "format", "pageReadsPerSync" }) &&
                Privacy("username") == "Password" && Privacy("password") == "Password" &&
                Options("security") == 2 && Options("format") == 8 &&
                observed["schemaRoundTrip"] == "port=1993,format=2,folder=INBOX";
