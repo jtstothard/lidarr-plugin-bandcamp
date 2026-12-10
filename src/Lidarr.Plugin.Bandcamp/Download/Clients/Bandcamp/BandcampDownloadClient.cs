@@ -143,6 +143,8 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             _logger.Debug("Bandcamp download client: Enqueued download {0} for '{1}' -> {2}",
                 downloadId, title, outputPath);
 
+            SweepLeftoverWorkingFolders();
+
             return downloadId;
         }
 
@@ -194,6 +196,28 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             if (deleteData)
             {
                 DeleteItemData(item);
+            }
+
+            SweepLeftoverWorkingFolders();
+        }
+
+        /// <summary>
+        /// Removes this client's empty working folders whose post-import delete failed earlier
+        /// (see <see cref="BandcampWorkingFolderSweeper"/>). Never fails the calling operation.
+        /// </summary>
+        private void SweepLeftoverWorkingFolders()
+        {
+            try
+            {
+                BandcampWorkingFolderSweeper.Sweep(
+                    Settings.DownloadPath,
+                    _taskQueue.GetItems().Values.Select(i => i.OutputPath),
+                    DateTime.UtcNow,
+                    _logger);
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Bandcamp download client: Leftover working folder sweep skipped");
             }
         }
 
