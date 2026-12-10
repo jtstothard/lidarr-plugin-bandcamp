@@ -44,6 +44,15 @@
   completes both through its email or checkout step and mails a download link. The fan does that step in
   their browser; the plugin never submits an email address or touches `/checkout`.
 
+**Emailed claim link**
+: The link in Bandcamp's "Your download from …" email after an email-gated or $0 claim:
+  `bandcamp.com/download?from=email|code&id=…&payment_id=…&sig=…&type=…`, with no `fsig`. Its `sig` and
+  `payment_id` grant that download, so it is never logged. Grabs go through the fan session.
+
+**Email indexer**
+: The optional "Bandcamp Email" RSS indexer. It reads emailed claim links from the user's mailbox over IMAP,
+  read-only, and names each release from one anonymous read of its download page.
+
 **Preview stream**
 : The 128kbps `mp3-128` audio behind the play button (`/stream`, `stream_redirect`, bcbits `/stream/`).
   A preview of the release, not a download; the plugin refuses these URLs.

@@ -570,7 +570,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         public async Task ResolveStatdownloadUrlAsync_CurrentBrowserExpirationDoesNotFetchStatusUrlOrRetryCredentials()
         {
             SetupGetAsync(CreateStringResponse("if ( window.Downloads ) { Downloads.statResult( {\"result\":\"err\",\"errortype\":\"ExpirationError\",\"url\":\"/status-only\",\"retry_url\":\"\"} ) };"));
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAsync<BandcampLinkExpiredException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 "identity=sentinel", "https://bandcamp.com/download/album/1?enc=flac", "flac"));
             Assert.Contains("download link has expired", error.Message);
             Assert.DoesNotContain("identity", error.Message);
@@ -590,16 +590,17 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         }
 
         [Theory]
-        [InlineData("\"\"", "download link has expired")]
-        [InlineData("\"https://files.example.com/free.mp3\"", "outside Bandcamp")]
-        public async Task ResolveStatdownloadUrlAsync_FreeDownloadWithoutUsableRetry_Throws(string retryUrl, string expected)
+        [InlineData("\"\"", "download link has expired", true)]
+        [InlineData("\"https://files.example.com/free.mp3\"", "outside Bandcamp", false)]
+        public async Task ResolveStatdownloadUrlAsync_FreeDownloadWithoutUsableRetry_Throws(string retryUrl, string expected, bool expired)
         {
             SetupGetAsync(CreateStringResponse("{\"result\":\"err\",\"errortype\":\"ExpiredFreeDownloadError\",\"retry_url\":" + retryUrl + "}"));
 
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAnyAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 string.Empty, "https://popplers5.bandcamp.com/download/track?enc=flac&fsig=old&id=1&ts=1.5", "flac"));
 
             Assert.Contains(expected, error.Message);
+            Assert.Equal(expired, error is BandcampLinkExpiredException);
             _innerHttpClientMock.Verify(c => c.ExecuteAsync(It.IsAny<HttpRequest>()), Times.Once);
         }
 
@@ -609,7 +610,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
             // Only the free-download error re-issues a link; purchase expiry semantics are unchanged.
             SetupGetAsync(CreateStringResponse("{\"result\":\"err\",\"errortype\":\"ExpirationError\",\"retry_url\":\"https://popplers5.bandcamp.com/download/album?enc=flac&sig=x\"}"));
 
-            var error = await Assert.ThrowsAsync<DownloadException>(() => CreateClient().ResolveStatdownloadUrlAsync(
+            var error = await Assert.ThrowsAsync<BandcampLinkExpiredException>(() => CreateClient().ResolveStatdownloadUrlAsync(
                 "identity=sentinel", "https://popplers5.bandcamp.com/download/album?enc=flac&sig=old", "flac"));
 
             Assert.Contains("download link has expired", error.Message);

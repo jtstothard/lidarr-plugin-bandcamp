@@ -336,8 +336,11 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             var request = builder.Build();
             var response = await _httpClient.ExecuteAsync(request);
 
-            var content = response.Content ?? string.Empty;
+            return ParseDownloadPageContent(response.Content ?? string.Empty);
+        }
 
+        private BandcampDownloadPageData? ParseDownloadPageContent(string content)
+        {
             // Try data-blob format first (current Bandcamp format on download pages)
             var blobMatch = DataBlobRegex.Match(content);
             if (blobMatch.Success)
@@ -370,6 +373,47 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             _logger.Debug("Bandcamp API: Failed to extract pagedata from download page");
             return null;
+        }
+
+        /// <summary>
+        /// Reads the download page behind a link from one of Bandcamp's "Your download from …" emails,
+        /// for the release's real artist and title (<c>digital_items[0]</c>) and format sizes. One
+        /// anonymous, rate-limited GET of the page the fan's own email links to: no account cookie, no
+        /// statdownload, no file. A challenge page or a 429 throws <see cref="BandcampPageUnavailableException"/>
+        /// so the caller can stop reading pages for a while; the plugin never solves challenges.
+        /// </summary>
+        /// <returns>The parsed page, or null when the page carries no download data.</returns>
+        public async Task<BandcampDownloadPageData?> GetEmailedDownloadPageAsync(string emailedLink)
+        {
+            if (!BandcampDownloadLink.IsEmailedClaim(emailedLink))
+            {
+                throw new DownloadException("Only links from Bandcamp's download emails can be read here.");
+            }
+
+            _logger.Debug("Bandcamp API: Reading an emailed download page for its artist and title");
+
+            var request = _httpClient.CreateRequestBuilder(emailedLink, string.Empty).Build();
+            var response = await _httpClient.ExecuteAsync(request, observeIdentity: false).ConfigureAwait(false);
+            var content = response.Content ?? string.Empty;
+
+            if ((int)response.StatusCode == 429)
+            {
+                throw new BandcampPageUnavailableException("Bandcamp rate limited the request (HTTP 429).", challenged: true);
+            }
+
+            if (BandcampReleaseOffer.IsChallengePage(content))
+            {
+                throw new BandcampPageUnavailableException(
+                    "Bandcamp answered with a browser challenge page instead of the download page.", challenged: true);
+            }
+
+            if ((int)response.StatusCode < 200 || (int)response.StatusCode >= 300)
+            {
+                throw new BandcampPageUnavailableException(
+                    $"Bandcamp answered HTTP {(int)response.StatusCode} for the download page.", challenged: false);
+            }
+
+            return ParseDownloadPageContent(content);
         }
 
         /// <summary>
@@ -546,9 +590,13 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                                 }
 
                                 var expired = errorType is "ExpirationError" or "ExpiredFreeDownloadError";
-                                throw new DownloadException(expired
-                                    ? "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link."
-                                    : "Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");
+                                if (expired)
+                                {
+                                    throw new BandcampLinkExpiredException(
+                                        "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link.");
+                                }
+
+                                throw new DownloadException("Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");
                             }
                             if (root.TryGetProperty("download_url", out var archive) && archive.ValueKind == JsonValueKind.String &&
                                 !string.IsNullOrWhiteSpace(archive.GetString()))
@@ -988,9 +1036,14 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                     }
 
                     // Extract title info
-                    if (item.TryGetProperty("title", out var title))
+                    if (item.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
                     {
                         downloadItem.Title = title.GetString();
+                    }
+
+                    if (item.TryGetProperty("artist", out var artist) && artist.ValueKind == JsonValueKind.String)
+                    {
+                        downloadItem.Artist = artist.GetString();
                     }
 
                     data.DownloadItems.Add(downloadItem);
@@ -1049,8 +1102,36 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         public long ItemId { get; set; }
         public string ItemType { get; set; } = "album";
         public string? Title { get; set; }
+        public string? Artist { get; set; }
         public Dictionary<string, string> DownloadUrls { get; set; } = new();
         public Dictionary<string, long> DownloadSizes { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Bandcamp's resolver reported the signed link as expired (<c>ExpirationError</c> or an
+    /// <c>ExpiredFreeDownloadError</c> with no <c>retry_url</c>).
+    /// </summary>
+    public class BandcampLinkExpiredException : DownloadException
+    {
+        public BandcampLinkExpiredException(string message)
+            : base(message)
+        {
+        }
+    }
+
+    /// <summary>
+    /// A page read was refused or challenged. <see cref="Challenged"/> means Bandcamp is pushing back
+    /// (Fastly challenge or HTTP 429), so callers must stop reading pages for a while.
+    /// </summary>
+    public class BandcampPageUnavailableException : DownloadException
+    {
+        public BandcampPageUnavailableException(string message, bool challenged)
+            : base(message)
+        {
+            Challenged = challenged;
+        }
+
+        public bool Challenged { get; }
     }
 
     /// <summary>

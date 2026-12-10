@@ -72,6 +72,68 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         }
 
         /// <summary>
+        /// A download link from one of Bandcamp's "Your download from …" emails:
+        /// <c>https://bandcamp.com/download?from=email|code&amp;id=…&amp;payment_id=…&amp;sig=…&amp;type=…</c>.
+        /// It has no <c>fsig</c> and goes through the account session like a purchase.
+        /// </summary>
+        public static bool IsEmailedClaim(string url)
+        {
+            if (!IsDownloadPage(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            var from = QueryValue(uri.Query, "from");
+            return (from == "email" || from == "code") &&
+                   HasQueryValue(uri.Query, "payment_id") &&
+                   HasQueryValue(uri.Query, "sig") &&
+                   !HasQueryValue(uri.Query, "fsig");
+        }
+
+        /// <summary>The value of a query parameter, or null. Values are returned undecoded.</summary>
+        public static string? QueryValue(string url, string name)
+        {
+            var query = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Query : url;
+            foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var split = part.Split('=', 2);
+                if (split.Length == 2 && split[0] == name && split[1].Length > 0)
+                {
+                    return split[1];
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// The URL with every signed or identifying query value replaced by <c>&lt;redacted&gt;</c>, for
+        /// logs and messages. Only <c>from</c>, <c>type</c> and <c>format</c> values survive; the
+        /// fragment is dropped. Anything that is not an absolute URL comes back as <c>&lt;redacted&gt;</c>.
+        /// </summary>
+        public static string Redact(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+                string.IsNullOrEmpty(uri.Host))
+            {
+                return "<redacted>";
+            }
+
+            var parts = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries);
+            var kept = new System.Collections.Generic.List<string>(parts.Length);
+            foreach (var part in parts)
+            {
+                var split = part.Split('=', 2);
+                kept.Add(split[0] is "from" or "type" or "format" && split.Length == 2
+                    ? part
+                    : split[0] + "=<redacted>");
+            }
+
+            var query = kept.Count == 0 ? string.Empty : "?" + string.Join("&", kept);
+            return $"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}{query}";
+        }
+
+        /// <summary>
         /// A public album or track page on a bandcamp.com subdomain
         /// (<c>https://artist.bandcamp.com/album/…</c> or <c>/track/…</c>).
         /// </summary>

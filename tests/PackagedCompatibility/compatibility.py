@@ -3,7 +3,7 @@ from pathlib import Path
 import tarfile
 
 
-SCENARIOS = ('healthy', 'warning', 'restored', 'disabled', 'multiple', 'retag')
+SCENARIOS = ('healthy', 'warning', 'restored', 'disabled', 'multiple', 'retag', 'email')
 
 
 def extract_runtime_dlls(archive_path, runtime):

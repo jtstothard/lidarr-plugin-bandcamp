@@ -1,20 +1,53 @@
 <!--
-  Custom ILRepack targets for Bandcamp plugin.
-  Since the plugin has no third-party dependencies of its own
-  (all deps are provided by the Lidarr host at runtime), ILRepack
-  simply repacks the plugin DLL (no-op merge) and cleans up the output.
+  Custom ILRepack targets for the Bandcamp plugin.
+
+  Lidarr installs exactly one DLL per plugin, so the plugin's own third-party
+  dependencies (MailKit, MimeKit and BouncyCastle, used by the opt-in email indexer)
+  are merged into Lidarr.Plugin.Bandcamp.dll and internalized. Lidarr itself ships
+  its own MailKit/MimeKit/BouncyCastle for email notifications: internalized copies
+  have no public types and no separate assembly identity, so they never collide with
+  the host's copies or with Lidarr's exported-type scanning.
+
+  Everything else (Lidarr.*, NLog, FluentValidation, System.*) stays an external
+  reference resolved from the host at runtime.
 
   Uses unique target names to avoid being overridden by the NuGet package's
-  default targets (which would fail because Lidarr DLLs aren't in output
-  and can't be resolved due to non-deterministic versioning).
+  default targets (which would merge every DLL in the output, including Lidarr's).
 -->
 <Project>
-    <Target Name="BandcampCleanOutput" AfterTargets="Build" Condition="$(Configuration.Contains('Release'))">
+    <Target Name="BandcampMergeDependencies" AfterTargets="Build" Condition="$(Configuration.Contains('Release'))">
+        <ItemGroup>
+            <!-- These packages ship implementation assemblies only (lib/, no ref/), so the compile
+                 reference is the assembly that runs. Library projects don't copy packages locally. -->
+            <_BandcampMergeInput Include="@(ReferencePath)"
+                                 Condition="'%(Filename)%(Extension)' == 'MailKit.dll' or '%(Filename)%(Extension)' == 'MimeKit.dll' or '%(Filename)%(Extension)' == 'BouncyCastle.Cryptography.dll'" />
+            <_BandcampLibraryPath Include="@(ReferencePath->'%(RootDir)%(Directory)')" />
+        </ItemGroup>
+        <RemoveDuplicates Inputs="@(_BandcampLibraryPath)">
+            <Output TaskParameter="Filtered" ItemName="_BandcampLibraryDirectory" />
+        </RemoveDuplicates>
+        <Error Condition="'@(_BandcampMergeInput->Count())' != '3'"
+               Text="Expected MailKit, MimeKit and BouncyCastle.Cryptography to merge; found: @(_BandcampMergeInput->'%(Filename)')" />
+        <!-- The primary input is the compiler's unmerged output, so an incremental build never re-merges a merged DLL. -->
+        <ILRepack
+                Parallel="true"
+                DebugInfo="true"
+                Internalize="true"
+                AllowDuplicateResources="false"
+                InputAssemblies="@(IntermediateAssembly);@(_BandcampMergeInput)"
+                LibraryPath="@(_BandcampLibraryDirectory)"
+                TargetKind="SameAsPrimaryAssembly"
+                OutputFile="$(OutputPath)$(TargetName)$(TargetExt)"
+        />
+    </Target>
+
+    <Target Name="BandcampCleanOutput" AfterTargets="BandcampMergeDependencies" Condition="$(Configuration.Contains('Release'))">
         <!-- Delete all files from output that aren't our plugin DLL or PDB -->
         <ItemGroup>
             <_OutputCleanup Include="$(OutputPath)*.dll" Exclude="$(OutputPath)$(TargetName)$(TargetExt)"/>
             <_OutputCleanup Include="$(OutputPath)*.pdb" Exclude="$(OutputPath)$(TargetName).pdb"/>
             <_OutputCleanup Include="$(OutputPath)*.xml"/>
+            <_OutputCleanup Include="$(OutputPath)*.config"/>
             <_OutputCleanup Include="$(OutputPath)*.json" Exclude="$(OutputPath)Lidarr.Plugin.Bandcamp.runtimeconfig.json"/>
             <_OutputCleanup Include="$(OutputPath)*.deps.json"/>
         </ItemGroup>

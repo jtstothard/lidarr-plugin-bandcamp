@@ -570,7 +570,7 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             return albumTitle;
         }
 
-        private static string FormatLabel(string formatKey, long size, double? albumDurationSeconds)
+        internal static string FormatLabel(string formatKey, long size, double? albumDurationSeconds)
         {
             return formatKey switch
             {
@@ -612,7 +612,7 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             return (int)Math.Round((sizeBytes * 8d) / durationSeconds.Value / 1000d);
         }
 
-        private static string CodecForFormat(string formatKey)
+        internal static string CodecForFormat(string formatKey)
         {
             return formatKey switch
             {
@@ -627,7 +627,7 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             };
         }
 
-        private static string ContainerForFormat(string formatKey)
+        internal static string ContainerForFormat(string formatKey)
         {
             return formatKey switch
             {

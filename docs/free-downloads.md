@@ -69,6 +69,27 @@ Fresh emailed link (a $0 name-your-price claim with `require_email_0`, emailed 2
 works without an account, and only aged ones need it. The session route handles both. The session leg itself
 (identity cookie on an emailed link) is not separately exercised.
 
+## Emailed links, picked up automatically (#75)
+
+The opt-in **Bandcamp Email** indexer (`Indexers/BandcampEmail/`) reads the mailbox over IMAP and offers
+each "Your download from …" email as an RSS release; the README section "Pick up emailed free downloads
+automatically" is the user-facing description. Decisions:
+
+| Question | Decision | Why |
+|---|---|---|
+| Which mail | From `bandcamp.com` or a subdomain, subject starting "Your download from", link with `from=email` or `from=code`, `payment_id` and `sig`, no `fsig`. `http` links become `https`. | Matches the observed emails; IMAP `SEARCH` is only a substring prefilter, so every message is checked again client-side. |
+| Mailbox access | `EXAMINE`, `BODY.PEEK[]`, `LOGOUT`. Never `SELECT`, `CLOSE`, `STORE`, `COPY`, `MOVE`, `EXPUNGE`. TLS only (SSL/TLS or STARTTLS), certificate checked, password login only (XOAUTH2/OAUTHBEARER removed). | The user's mailbox is not ours to change. `CLOSE` could expunge, so the folder is never closed. |
+| Artist and title | One anonymous GET of the emailed download page; `digital_items[0].artist` and `.title`. The sender name is used only if the page names no artist. | Label emails name the label. The same page already tells the grab which formats exist, so it is the cheapest correct source. |
+| Page read limits | Max `Page Reads Per Sync` (default 3, max 10) per RSS sync; results cached by a hash of `payment_id` for the process lifetime; failures back off 30 min doubling to 24 h; a page without release data waits 24 h; a challenge page or 429 pauses every page read for 1 h. All reads go through `BandcampHttpClient` (2 s, key `bandcamp`). | Issue #75 allows one read per new email and no polling. Unresolved emails are skipped, not guessed: a wrong artist could grab the wrong album. |
+| Title and format | `Artist - Album [WEB] [<format>]` from the same builder as search results, brackets removed from the names; `Format` setting (default FLAC) sets the tag, `#format=` and the size from the page. One release per email. | Lidarr's parser drops bracketed name parts (see the v1.3.1 push note). A setting lets MP3-only profiles work. |
+| Release identity | GUID `bandcamp-email-<16 hex>-<format>` where the hex is a SHA-256 prefix of `payment_id|id`. | Stable across syncs and never exposes `payment_id`. |
+| Expired links | `ExpirationError` from statdownload on an emailed link fails the grab with: add the address under Bandcamp Settings → Fan → Payment email addresses, or claim again. An emailed page with no downloads says the same. | Matches the behaviour observed for aged links in #74. |
+| Failures | Mailbox errors mark the indexer failed (`RecordFailure`, so Lidarr backs off and warns) with a fixed message; MailKit's own messages are never passed on. | Server replies can quote usernames. |
+| Dependencies | MailKit/MimeKit 4.17.0 and BouncyCastle 2.6.2 merged and internalized by ILRepack. | One-DLL distribution; Lidarr ships its own, different copies. See `tests/PackagedCompatibility/SUPPORT.md`. |
+
+Not done: no persistent cache (after a restart each still-recent email costs one more page read, within the
+per-sync cap), no OAuth login (app passwords only), and no live run against a real mailbox and Lidarr yet.
+
 ## Phase 2: discovery assessment (deferred)
 
 Automatic discovery would need a list of candidate releases. The collection can't supply one, because free
