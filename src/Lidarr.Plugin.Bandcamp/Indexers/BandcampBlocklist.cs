@@ -4,21 +4,36 @@ using System.Globalization;
 using System.Linq;
 using NzbDrone.Core.Blocklisting;
 using NzbDrone.Core.Download;
+using NzbDrone.Core.Download.Clients.Bandcamp;
 using NzbDrone.Core.Parser.Model;
 
 namespace NzbDrone.Core.Indexers
 {
     /// <summary>
     /// Lidarr only blocklists releases of a protocol that has an <see cref="IBlocklistForProtocol"/>;
-    /// it ships one for torrent and usenet. Without this one a failed Bandcamp grab (an expired
-    /// emailed link, say) would be offered and grabbed again on every RSS sync. Modelled on
-    /// Lidarr's <c>UsenetBlocklist</c>: a release matches a blocklist entry by title, indexer and
-    /// publish date. Lidarr's container picks it up from the plugin assembly like any other service.
+    /// it ships one for torrent and usenet. Without this one a failed grab of an emailed free download
+    /// (an expired link, say) would be offered and grabbed again on every RSS sync.
+    ///
+    /// It only ever blocks emailed claims (<c>from=email</c> or <c>from=code</c> links from the email
+    /// indexer). Purchases, collection items and search results behave as they did before: a failed grab
+    /// is retried, never blocklisted, since most of their failures are network errors, 5xx answers or
+    /// challenges that pass. Once a protocol has an <see cref="IBlocklistForProtocol"/> Lidarr writes a
+    /// row for every failure of it; rows for anything but an emailed claim carry no publish date, say in
+    /// their message that they block nothing, and never match.
+    ///
+    /// An emailed claim matches by exact title, indexer and publish date. The publish date is the
+    /// email's own Date (whole seconds), so a later claim of the same album is a different release.
     /// </summary>
     public class BandcampBlocklist : IBlocklistForProtocol
     {
-        /// <summary>How far apart two publish dates may be and still name the same release.</summary>
-        internal static readonly TimeSpan PublishDateTolerance = TimeSpan.FromMinutes(2);
+        /// <summary>
+        /// How far apart two publish dates may be and still name the same claim. Lidarr stores the grab's
+        /// publish date to the second, and an email's Date is exact, so this only absorbs that rounding.
+        /// </summary>
+        internal static readonly TimeSpan PublishDateTolerance = TimeSpan.FromSeconds(1);
+
+        internal const string NotBlockingNote =
+            "Not blocklisted: Bandcamp only blocklists emailed free downloads; purchases and search results are retried. ";
 
         private readonly IBlocklistRepository _blocklistRepository;
 
@@ -31,6 +46,11 @@ namespace NzbDrone.Core.Indexers
 
         public bool IsBlocklisted(int artistId, ReleaseInfo release)
         {
+            if (!IsEmailedClaim(release.DownloadUrl))
+            {
+                return false;
+            }
+
             return _blocklistRepository.BlocklistedByTitle(artistId, release.Title)
                 .Where(b => b.Protocol == Protocol)
                 .Any(b => SameRelease(b, release));
@@ -40,6 +60,7 @@ namespace NzbDrone.Core.Indexers
         {
             // Grab history is stored as JSON with camelCase keys; read it without caring about case.
             var data = new Dictionary<string, string>(message.Data ?? new Dictionary<string, string>(), StringComparer.OrdinalIgnoreCase);
+            var emailed = IsEmailedClaim(Value(data, "downloadUrl"));
 
             return new Blocklist
             {
@@ -48,13 +69,18 @@ namespace NzbDrone.Core.Indexers
                 SourceTitle = message.SourceTitle,
                 Quality = message.Quality,
                 Date = DateTime.UtcNow,
-                PublishedDate = ParseDate(Value(data, "publishedDate")),
+
+                // Without a publish date a row never matches (see SameRelease).
+                PublishedDate = emailed ? ParseDate(Value(data, "publishedDate")) : null,
                 Size = long.TryParse(Value(data, "size"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var size) ? size : null,
                 Indexer = Value(data, "indexer"),
                 Protocol = Value(data, "protocol") ?? Protocol,
-                Message = message.Message
+                Message = emailed ? message.Message : NotBlockingNote + message.Message
             };
         }
+
+        private static bool IsEmailedClaim(string? downloadUrl) =>
+            !string.IsNullOrWhiteSpace(downloadUrl) && BandcampDownloadLink.IsEmailedClaim(BandcampDownloadLink.Normalize(downloadUrl));
 
         private static bool SameRelease(Blocklist item, ReleaseInfo release)
         {
@@ -69,9 +95,10 @@ namespace NzbDrone.Core.Indexers
                 return false;
             }
 
+            // A row with no publish date cannot say which claim failed, so it blocks none.
             if (!item.PublishedDate.HasValue)
             {
-                return true;
+                return false;
             }
 
             var difference = Utc(item.PublishedDate.Value) - Utc(release.PublishDate);

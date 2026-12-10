@@ -57,7 +57,8 @@
 
 **Bandcamp blocklist**
 : `BandcampBlocklist`, the plugin's `IBlocklistForProtocol` for the Bandcamp protocol. Lidarr only blocklists
-  failed grabs of protocols that have one; it matches by title, indexer and publish date.
+  failed grabs of protocols that have one. It only blocks emailed claims, by exact title, indexer and the
+  email's publish date (to the second); purchases and search results are retried, never blocked.
 
 **Preview stream**
 : The 128kbps `mp3-128` audio behind the play button (`/stream`, `stream_redirect`, bcbits `/stream/`).

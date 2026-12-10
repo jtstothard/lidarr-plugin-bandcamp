@@ -70,8 +70,9 @@ The `email` scenario runs the packaged DLL against each runtime and checks:
   release cache, and resolves the cache as a singleton;
 - the same scan registers `BandcampBlocklist` as an `IBlocklistForProtocol` (Lidarr ships one only for
   torrent and usenet); the container composes the runtime's own `BlocklistService` with it, and that
-  service blocklists a failed Bandcamp grab (a `DownloadFailedEvent` carrying grab-history data) and
-  rejects the same release on the next sync while letting a later claim through;
+  service blocklists a failed emailed claim (a `DownloadFailedEvent` carrying grab-history data) and
+  rejects the same release on the next sync while letting a later claim through, and still offers a
+  purchase whose grab failed (its row blocks nothing);
 - Lidarr's `SchemaBuilder` builds the settings schema (field order including **Only Starred Emails**, masked username and password,
   2 encryption and 8 format options) and reads changed values back with `ReadFromSchema`;
 - the indexer, built from that runtime's types, passes `Test()` and `FetchRecent()` turns one synthetic

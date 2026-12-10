@@ -13,8 +13,9 @@ using System.Runtime.Loader;
 //    turns one synthetic email on a loopback TLS IMAP server into one release, reading the
 //    (fake) download page once, while the mailbox sees only EXAMINE and BODY.PEEK;
 //  - Lidarr's container registers BandcampBlocklist as an IBlocklistForProtocol, injects it into the
-//    runtime's own BlocklistService, and that service then blocklists a failed Bandcamp grab and
-//    rejects the same release on the next sync (without it, Lidarr never blocklists the protocol).
+//    runtime's own BlocklistService, and that service then blocklists a failed emailed claim and
+//    rejects the same release on the next sync (without it, Lidarr never blocklists the protocol),
+//    while a failed purchase is still offered again, as before the email indexer existed.
 // No network beyond loopback, no credentials, no Bandcamp requests.
 static class EmailProbe
 {
@@ -275,16 +276,36 @@ static class EmailProbe
             ["indexer"] = "Bandcamp Email",
             ["publishedDate"] = published.ToString("s") + "Z",
             ["size"] = "10485760",
-            ["protocol"] = "BandcampDownloadProtocol"
+            ["protocol"] = "BandcampDownloadProtocol",
+            ["downloadUrl"] = Link + "#format=flac"
         });
         service.GetType().GetMethod("Handle", new[] { failed.GetType() })!.Invoke(service, new[] { failed });
 
-        object Offer(DateTime date)
+        // A failed purchase from the collection: Lidarr writes a row, but it must block nothing.
+        const string paidTitle = "Probe Artist - Paid Album [WEB] [FLAC]";
+        const string paidLink = "https://bandcamp.com/download?from=collection&payment_id=2000000002&sig=0123456789abcdef0123456789abcdef&sitem_id=3000000002#format=flac";
+        var paid = Activator.CreateInstance(failed.GetType())!;
+        Set(paid, "ArtistId", 3);
+        Set(paid, "AlbumIds", new List<int> { 31 });
+        Set(paid, "SourceTitle", paidTitle);
+        Set(paid, "Message", "Bandcamp request failed; check network and service availability");
+        Set(paid, "Data", new Dictionary<string, string>
+        {
+            ["indexer"] = "Bandcamp",
+            ["publishedDate"] = published.ToString("s") + "Z",
+            ["size"] = "10485760",
+            ["protocol"] = "BandcampDownloadProtocol",
+            ["downloadUrl"] = paidLink
+        });
+        service.GetType().GetMethod("Handle", new[] { paid.GetType() })!.Invoke(service, new[] { paid });
+
+        object Offer(DateTime date, string releaseTitle = title, string indexer = "Bandcamp Email", string url = Link + "#format=flac")
         {
             var release = Activator.CreateInstance(core.GetType("NzbDrone.Core.Parser.Model.ReleaseInfo", true)!)!;
-            Set(release, "Title", title);
-            Set(release, "Indexer", "Bandcamp Email");
+            Set(release, "Title", releaseTitle);
+            Set(release, "Indexer", indexer);
             Set(release, "PublishDate", date);
+            Set(release, "DownloadUrl", url);
             Set(release, "DownloadProtocol", "BandcampDownloadProtocol");
             return release;
         }
@@ -292,10 +313,12 @@ static class EmailProbe
         var blocklisted = service.GetType().GetMethod("Blocklisted")!;
         var sameRejected = (bool)blocklisted.Invoke(service, new object[] { 3, Offer(published) })!;
         var laterClaimAllowed = !(bool)blocklisted.Invoke(service, new object[] { 3, Offer(published.AddDays(2)) })!;
+        var purchaseRetried = !(bool)blocklisted.Invoke(service, new object[] { 3, Offer(published, paidTitle, "Bandcamp", paidLink) })!;
         observed["blocklistRows"] = rows.Count.ToString();
         observed["blocklistRejectsSameRelease"] = sameRejected.ToString();
         observed["blocklistAllowsLaterClaim"] = laterClaimAllowed.ToString();
-        return bandcamp != null && rows.Count == 1 && sameRejected && laterClaimAllowed;
+        observed["blocklistRetriesPurchase"] = purchaseRetried.ToString();
+        return bandcamp != null && rows.Count == 2 && sameRejected && laterClaimAllowed && purchaseRetried;
     }
 
     private static bool Schema(object settings, AssemblyLoadContext context, Dictionary<string, string?> observed)
