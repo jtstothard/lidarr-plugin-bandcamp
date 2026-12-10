@@ -32,6 +32,9 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
         public string Folder { get; init; } = "INBOX";
         public DateTime SinceUtc { get; init; }
 
+        /// <summary>Only messages carrying the IMAP <c>\Flagged</c> flag (Gmail: starred). Searched on, never set.</summary>
+        public bool OnlyFlagged { get; init; }
+
         /// <summary>The most recent matching messages to look at in one read.</summary>
         public int MaxMessages { get; init; } = 100;
 

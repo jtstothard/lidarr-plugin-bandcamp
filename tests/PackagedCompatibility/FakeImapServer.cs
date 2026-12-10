@@ -49,6 +49,12 @@ public sealed class FakeImapServer : IDisposable
 
     public List<FakeImapMessage> Inbox => Folders["INBOX"];
 
+    /// <summary>
+    /// SPECIAL-USE attributes by folder name (for example "[Google Mail]/All Mail" → "\\All"). When
+    /// any are set the server advertises SPECIAL-USE, as Gmail does.
+    /// </summary>
+    public Dictionary<string, string> SpecialUse { get; } = new(StringComparer.Ordinal);
+
     /// <summary>Every command line received (LOGIN arguments replaced), in order.</summary>
     public IReadOnlyList<string> Commands => _commands.ToArray();
 
@@ -100,7 +106,7 @@ public sealed class FakeImapServer : IDisposable
             }
 
             var session = new Session(this, stream);
-            await session.WriteAsync("* OK [CAPABILITY " + Capabilities(_startTls) + "] Fake IMAP ready").ConfigureAwait(false);
+            await session.WriteAsync("* OK [CAPABILITY " + Capabilities(_startTls && stream is not SslStream) + "] Fake IMAP ready").ConfigureAwait(false);
             await session.RunAsync().ConfigureAwait(false);
         }
         catch (Exception) when (_stop.IsCancellationRequested) { }
@@ -112,7 +118,8 @@ public sealed class FakeImapServer : IDisposable
         }
     }
 
-    private static string Capabilities(bool offerStartTls) => offerStartTls ? "IMAP4rev1 STARTTLS LOGINDISABLED" : "IMAP4rev1";
+    private string Capabilities(bool beforeTls) =>
+        beforeTls ? "IMAP4rev1 STARTTLS LOGINDISABLED" : "IMAP4rev1" + (SpecialUse.Count > 0 ? " SPECIAL-USE" : string.Empty);
 
     private async Task<Stream> SecureAsync(Stream stream)
     {
@@ -238,7 +245,7 @@ public sealed class FakeImapServer : IDisposable
                 switch (name)
                 {
                     case "CAPABILITY":
-                        await WriteAsync("* CAPABILITY " + Capabilities(_server._startTls && _stream is not SslStream)).ConfigureAwait(false);
+                        await WriteAsync("* CAPABILITY " + _server.Capabilities(_server._startTls && _stream is not SslStream)).ConfigureAwait(false);
                         await WriteAsync(tag + " OK CAPABILITY completed").ConfigureAwait(false);
                         break;
                     case "NOOP":
@@ -256,15 +263,18 @@ public sealed class FakeImapServer : IDisposable
                         else if (args.Count == 2 && args[0] == User && args[1] == Pass)
                         {
                             _authenticated = true;
-                            await WriteAsync(tag + " OK [CAPABILITY IMAP4rev1] Logged in").ConfigureAwait(false);
+                            await WriteAsync(tag + " OK [CAPABILITY " + _server.Capabilities(false) + "] Logged in").ConfigureAwait(false);
                         }
                         else
                         {
                             await WriteAsync(tag + " NO [AUTHENTICATIONFAILED] Invalid credentials").ConfigureAwait(false);
                         }
                         break;
-                    case "LIST" when _authenticated && args.Count == 2:
-                        await ListAsync(args[1]).ConfigureAwait(false);
+                    case "LIST" when _authenticated && args.Count >= 2:
+                        // LIST "" pattern, LIST (SPECIAL-USE) "" pattern, or LIST "" pattern RETURN (SPECIAL-USE).
+                        var listArgs = args.Where(a => !a.StartsWith('(') && !a.Equals("RETURN", StringComparison.OrdinalIgnoreCase)).ToList();
+                        var specialOnly = args.Count > 0 && args[0].Equals("(SPECIAL-USE)", StringComparison.OrdinalIgnoreCase);
+                        await ListAsync(listArgs.Count >= 2 ? listArgs[1] : string.Empty, specialOnly).ConfigureAwait(false);
                         await WriteAsync(tag + " OK LIST completed").ConfigureAwait(false);
                         break;
                     case "EXAMINE" when _authenticated && args.Count >= 1:
@@ -313,7 +323,7 @@ public sealed class FakeImapServer : IDisposable
             }
         }
 
-        private async Task ListAsync(string pattern)
+        private async Task ListAsync(string pattern, bool specialOnly = false)
         {
             if (pattern.Length == 0)
             {
@@ -323,11 +333,17 @@ public sealed class FakeImapServer : IDisposable
 
             foreach (var folder in _server.Folders.Keys)
             {
+                var special = _server.SpecialUse.TryGetValue(folder, out var attribute) ? " " + attribute : string.Empty;
+                if (specialOnly && special.Length == 0)
+                {
+                    continue;
+                }
+
                 if (string.Equals(folder, pattern, StringComparison.Ordinal) ||
                     (folder == "INBOX" && pattern.Equals("INBOX", StringComparison.OrdinalIgnoreCase)) ||
                     pattern is "*" or "%")
                 {
-                    await WriteAsync($"* LIST (\\HasNoChildren) \"/\" \"{folder}\"").ConfigureAwait(false);
+                    await WriteAsync($"* LIST (\\HasNoChildren{special}) \"/\" \"{folder}\"").ConfigureAwait(false);
                 }
             }
         }
@@ -361,6 +377,9 @@ public sealed class FakeImapServer : IDisposable
                         break;
                     case "ALL":
                         break;
+                    case "FLAGGED":
+                        result = result.Where(m => m.Flags.Contains("\\Flagged"));
+                        break;
                     default:
                         throw new InvalidOperationException("Unsupported search key in fake server: " + key);
                 }
@@ -383,14 +402,25 @@ public sealed class FakeImapServer : IDisposable
                 if (upper.Contains("RFC822.SIZE")) parts.Add("RFC822.SIZE " + message.Raw.Length);
 
                 var body = upper.Contains("BODY.PEEK[]") || upper.Contains("BODY[]");
-                if (upper.Contains("BODY[]") && !upper.Contains("BODY.PEEK[]"))
+                var headerFields = System.Text.RegularExpressions.Regex.Match(upper, @"BODY(?<peek>\.PEEK)?\[HEADER\.FIELDS \((?<names>[^)]*)\)\]");
+                if ((upper.Contains("BODY[]") && !upper.Contains("BODY.PEEK[]")) ||
+                    (headerFields.Success && !headerFields.Groups["peek"].Success))
                 {
                     // A non-peek body fetch sets \Seen on a real server.
                     message.Flags.Add("\\Seen");
                 }
 
                 var prefix = $"* {Sequence(message)} FETCH (" + string.Join(" ", parts);
-                if (body)
+                if (headerFields.Success)
+                {
+                    var names = headerFields.Groups["names"].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    var headers = Encoding.UTF8.GetBytes(message.Headers(names) + "\r\n");
+                    await WriteRawAsync(Encoding.ASCII.GetBytes(prefix + (parts.Count > 0 ? " " : string.Empty) +
+                        $"BODY[HEADER.FIELDS ({string.Join(" ", names)})] {{{headers.Length}}}\r\n")).ConfigureAwait(false);
+                    await WriteRawAsync(headers).ConfigureAwait(false);
+                    await WriteAsync(")").ConfigureAwait(false);
+                }
+                else if (body)
                 {
                     await WriteRawAsync(Encoding.ASCII.GetBytes(prefix + (parts.Count > 0 ? " " : string.Empty) + $"BODY[] {{{message.Raw.Length}}}\r\n")).ConfigureAwait(false);
                     await WriteRawAsync(message.Raw).ConfigureAwait(false);
@@ -486,6 +516,29 @@ public sealed class FakeImapMessage
     public byte[] Raw { get; }
     public HashSet<string> Flags { get; } = new();
 
+    /// <summary>The raw header lines (with folded continuations) whose names are listed, in message order.</summary>
+    public string Headers(IEnumerable<string> names)
+    {
+        var wanted = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var text = new StringBuilder();
+        var keep = false;
+        foreach (var line in Encoding.UTF8.GetString(Raw).Split("\r\n"))
+        {
+            if (line.Length == 0) break;
+            if (line[0] is ' ' or '\t')
+            {
+                if (keep) text.Append(line).Append("\r\n");
+                continue;
+            }
+
+            var colon = line.IndexOf(':');
+            keep = colon > 0 && wanted.Contains(line[..colon]);
+            if (keep) text.Append(line).Append("\r\n");
+        }
+
+        return text.ToString();
+    }
+
     public string Header(string name)
     {
         foreach (var line in Encoding.UTF8.GetString(Raw).Split("\r\n"))
@@ -503,7 +556,8 @@ public sealed class FakeImapMessage
     /// All identifiers are made up.
     /// </summary>
     public static FakeImapMessage BandcampDownload(uint uid, DateTime date, string sender, string title, string link,
-        string fromAddress = "noreply@bandcamp.com", string? subject = null, bool textPart = true)
+        string fromAddress = "noreply@bandcamp.com", string? subject = null, bool textPart = true, string? fromHeader = null,
+        int paddingBytes = 0)
     {
         var htmlLink = link.Replace("&", "&amp;");
         var text = textPart
@@ -525,7 +579,7 @@ public sealed class FakeImapMessage
                """
             : string.Empty;
         var raw = $"""
-                   From: {sender} <{fromAddress}>
+                   From: {fromHeader ?? sender + " <" + fromAddress + ">"}
                    Reply-To: {sender} <{fromAddress}>
                    To: Fan <fan@example.test>
                    Subject: {subject ?? "Your download from " + sender}
@@ -541,6 +595,7 @@ public sealed class FakeImapMessage
 
                    <html><body><p>To start your free download of "{title}," please click the following link:</p>
                    <p><a href="{htmlLink}">{htmlLink}</a><br></p></body></html>
+                   {(paddingBytes > 0 ? "<!--" + new string('x', paddingBytes) + "-->" : string.Empty)}
                    --b1--
 
                    """;

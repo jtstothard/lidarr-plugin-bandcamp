@@ -1,4 +1,8 @@
 using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using NzbDrone.Core.Download.Clients.Bandcamp;
 using NzbDrone.Core.Indexers.BandcampEmail;
 using Xunit;
@@ -39,7 +43,6 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
 
             Assert.NotNull(email);
             Assert.Equal(HttpsEmailedLink, email!.Link);
-            Assert.Equal("album", email.ItemType);
             Assert.Equal("Example Album", email.EmailTitle);
             Assert.Equal("Example Artist", email.SenderName);
             Assert.Equal(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc), email.ReceivedUtc);
@@ -57,7 +60,6 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
 
             Assert.NotNull(email);
             Assert.StartsWith("https://bandcamp.com/download?from=code&", email!.Link);
-            Assert.Equal("track", email.ItemType);
         }
 
         [Fact]
@@ -84,6 +86,83 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
             Assert.NotEqual(first.PaymentKey, other.PaymentKey);
         }
 
+        [Fact]
+        public void PaymentKey_IsKeyedWithTheSignature_SoItCannotBeBruteForcedFromTheIds()
+        {
+            var email = BandcampDownloadEmail.TryParse(Message(Body(EmailedLink)))!;
+            var otherSig = BandcampDownloadEmail.TryParse(Message(Body(EmailedLink.Replace("sig=0123456789abcdef", "sig=fedcba9876543210"))))!;
+
+            // An unsalted hash of the two 10-digit ids can be reversed by trying every id pair.
+            var unsalted = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("2222222222|1111111111")), 0, 8).ToLowerInvariant();
+            Assert.NotEqual(unsalted, email.PaymentKey);
+            Assert.NotEqual(email.PaymentKey, otherSig.PaymentKey);
+            var keyed = Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef"),
+                Encoding.UTF8.GetBytes("2222222222|1111111111")), 0, 8).ToLowerInvariant();
+            Assert.Equal(keyed, email.PaymentKey);
+        }
+
+        [Fact]
+        public void WrappedSignatureInPlainText_LosesToTheFullHtmlHref()
+        {
+            // Hard-wrapped inside sig: the plain-text link ends half way through the signature.
+            var wrapped = EmailedLink.Replace("sig=0123456789abcdef", "sig=0123456789abcdef\n");
+            var html = $"<a href=\"{HttpsEmailedLink.Replace("&", "&amp;")}\">download</a>";
+
+            var email = BandcampDownloadEmail.TryParse(Message(Body(wrapped), html));
+
+            Assert.Equal(HttpsEmailedLink, email!.Link);
+        }
+
+        [Fact]
+        public void TextAndHtmlLinksDisagreeing_TheHtmlHrefWins()
+        {
+            // Wrapped after the signature: still a valid-looking claim link, but cut short.
+            var wrapped = EmailedLink.Replace("type=album", "type=al\nbum");
+            var html = $"<a href=\"{HttpsEmailedLink.Replace("&", "&amp;")}\">download</a>";
+
+            var email = BandcampDownloadEmail.TryParse(Message(Body(wrapped), html));
+
+            Assert.Equal(HttpsEmailedLink, email!.Link);
+        }
+
+        [Fact]
+        public void ShortSignature_IsNotAnEmailedClaim()
+        {
+            Assert.Null(BandcampDownloadEmail.TryParse(Message(Body(EmailedLink.Replace("sig=0123456789abcdef0123456789abcdef", "sig=0123456789abcdef")))));
+        }
+
+        [Fact]
+        public void LongTitle_IsCappedForLogs()
+        {
+            var email = BandcampDownloadEmail.TryParse(Message(Body(EmailedLink, new string('x', 280))))!;
+
+            Assert.Equal(BandcampDownloadEmail.MaxTitleChars, email.EmailTitle!.Length);
+        }
+
+        public static TheoryData<string, string?, string?> HostileBodies() => new()
+        {
+            // Many openings of the title sentence and no close: quadratic for a lazy .+? pattern.
+            { "title", string.Concat(Enumerable.Repeat("free download of \"aaaa ", 40_000)), null },
+            // An unclosed tag run: quadratic for <[^>]*>.
+            { "tags", null, new string('<', 400_000) },
+            // Many unclosed href attributes.
+            { "hrefs", null, string.Concat(Enumerable.Repeat("href=\"x", 60_000)) },
+            { "spaces", "free" + new string(' ', 400_000) + "x", "<p>" + new string(' ', 400_000) }
+        };
+
+        [Theory]
+        [MemberData(nameof(HostileBodies))]
+        public void HostileBody_IsParsedQuicklyWithoutThrowing(string name, string? text, string? html)
+        {
+            var timer = Stopwatch.StartNew();
+
+            var email = BandcampDownloadEmail.TryParse(Message(EmailedLink + "\n" + text, html));
+
+            timer.Stop();
+            Assert.True(timer.Elapsed < TimeSpan.FromSeconds(2), $"{name} took {timer.Elapsed}");
+            Assert.Equal(HttpsEmailedLink, email!.Link);
+        }
+
         [Theory]
         [InlineData("noreply@bandcamp.com", true)]
         [InlineData("NoReply@Bandcamp.COM", true)]
@@ -91,6 +170,10 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         [InlineData("noreply@evilbandcamp.com", false)]
         [InlineData("noreply@bandcamp.com.example.test", false)]
         [InlineData("bandcamp.com@example.test", false)]
+        [InlineData("noreply@bandcamp.com@evil.example", false)]
+        [InlineData("evil.example@noreply@bandcamp.com", false)]
+        [InlineData("noreply@bandcamp.com, other@evil.example", false)]
+        [InlineData("<noreply@bandcamp.com>", false)]
         [InlineData("", false)]
         [InlineData(null, false)]
         public void Sender_MustBeBandcampOrASubdomain(string? address, bool expected)
@@ -130,17 +213,6 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         public void EmailsWithoutAnEmailedClaimLink_AreIgnored(string link)
         {
             Assert.Null(BandcampDownloadEmail.TryParse(Message(Body(link))));
-        }
-
-        [Fact]
-        public void Redact_RemovesEverySignedOrIdentifyingValue()
-        {
-            var redacted = BandcampDownloadLink.Redact(EmailedLink + "#format=flac");
-
-            Assert.Equal("http://bandcamp.com/download?from=email&id=<redacted>&payment_id=<redacted>&sig=<redacted>&type=album", redacted);
-            Assert.Equal("<redacted>", BandcampDownloadLink.Redact("not a url sig=abc"));
-            Assert.Equal("https://bandcamp.com/download?fsig=<redacted>&id=<redacted>&ts=<redacted>&type=track",
-                BandcampDownloadLink.Redact("https://bandcamp.com/download?fsig=0123&id=1&ts=2&type=track"));
         }
 
         [Fact]
