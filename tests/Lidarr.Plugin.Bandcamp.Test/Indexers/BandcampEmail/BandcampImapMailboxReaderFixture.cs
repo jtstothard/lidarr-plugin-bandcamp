@@ -265,9 +265,9 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         {
             // MimeKit's lenient message parser reads each of these as noreply@bandcamp.com.
             var raw = $"From: {from}\r\nSubject: Your download from Bandcamp\r\nDate: Tue, 01 Dec 2026 12:00:00 +0000\r\n\r\n{Link(1)}\r\n";
-            var message = MimeKit.MimeMessage.Load(new System.IO.MemoryStream(System.Text.Encoding.ASCII.GetBytes(raw)));
 
-            var parsed = BandcampImapMailboxReader.ToMailboxMessage(message);
+            // Raw bytes, not MimeKit objects: in Release the plugin carries its own internalized MimeKit.
+            var parsed = BandcampImapMailboxReader.ToMailboxMessage(System.Text.Encoding.ASCII.GetBytes(raw));
 
             Assert.False(BandcampDownloadEmail.IsBandcampSender(parsed.FromAddress));
             Assert.Null(BandcampDownloadEmail.TryParse(parsed));
@@ -276,12 +276,13 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.BandcampEmail
         [Fact]
         public void StrictSender_AcceptsOneBandcampMailbox()
         {
-            var headers = new MimeKit.HeaderList { { "From", "Example Artist <noreply@bandcamp.com>" } };
+            Assert.Equal(("noreply@bandcamp.com", "Example Artist"),
+                BandcampImapMailboxReader.StrictSender(new[] { "Example Artist <noreply@bandcamp.com>" }));
 
-            Assert.Equal(("noreply@bandcamp.com", "Example Artist"), BandcampImapMailboxReader.StrictSender(headers));
-
-            headers.Add("From", "Second <noreply@bandcamp.com>");
-            Assert.Equal((null, null), BandcampImapMailboxReader.StrictSender(headers));
+            // Two From headers, even if both look right.
+            Assert.Equal((null, null),
+                BandcampImapMailboxReader.StrictSender(new[] { "Example Artist <noreply@bandcamp.com>", "Second <noreply@bandcamp.com>" }));
+            Assert.Equal((null, null), BandcampImapMailboxReader.StrictSender(System.Array.Empty<string>()));
         }
 
         [Fact]

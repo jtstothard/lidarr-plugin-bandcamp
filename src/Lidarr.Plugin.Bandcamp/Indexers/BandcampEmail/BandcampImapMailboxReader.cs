@@ -163,19 +163,31 @@ namespace NzbDrone.Core.Indexers.BandcampEmail
             };
         }
 
-        /// <summary>
-        /// The one sender of a message, or nulls. Exactly one From header holding exactly one mailbox
-        /// (no group, no source route), whose raw address text has exactly one <c>@</c> and matches what
-        /// MimeKit parsed. Anything looser is treated as not from Bandcamp.
-        /// </summary>
-        internal static (string? Address, string? Name) StrictSender(HeaderList? headers)
+        /// <summary>Parses raw message bytes with the plugin's own (merged) MimeKit. For tests, which can't pass MimeKit types across.</summary>
+        internal static BandcampMailboxMessage ToMailboxMessage(byte[] raw)
         {
-            if (headers == null || headers.Count(h => h.Id == HeaderId.From) != 1)
+            using var stream = new MemoryStream(raw, writable: false);
+            return ToMailboxMessage(MimeMessage.Load(stream));
+        }
+
+        private static (string? Address, string? Name) StrictSender(HeaderList? headers) =>
+            headers == null
+                ? (null, null)
+                : StrictSender(headers.Where(h => h.Id == HeaderId.From).Select(h => h.Value).ToList());
+
+        /// <summary>
+        /// The one sender of a message, or nulls, from the values of its From headers. Exactly one From
+        /// header holding exactly one mailbox (no group, no source route), whose raw address text has
+        /// exactly one <c>@</c> and matches what MimeKit parsed. Anything looser is treated as not from Bandcamp.
+        /// </summary>
+        internal static (string? Address, string? Name) StrictSender(IReadOnlyList<string> fromValues)
+        {
+            if (fromValues.Count != 1)
             {
                 return (null, null);
             }
 
-            var value = headers[HeaderId.From];
+            var value = fromValues[0];
             if (string.IsNullOrWhiteSpace(value) ||
                 !InternetAddressList.TryParse(value, out var list) ||
                 list.Count != 1 || list[0] is not MailboxAddress mailbox || mailbox.Route.Count > 0)
