@@ -74,6 +74,36 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
             Assert.Equal(2, _homepageCalls);
         }
 
+        [Fact]
+        public async Task Download_FreeDownloadPage_EnqueuesWithoutSessionCheck()
+        {
+            _homepage = DeadHomepage;
+            var (client, queue) = CreateClient();
+            using var _ = queue;
+            var remoteAlbum = CreateRemoteAlbum("111");
+            remoteAlbum.Release.DownloadUrl = BandcampFreeDownloadFixture.FreePage + "#format=flac";
+
+            var downloadId = await client.Download(remoteAlbum, Mock.Of<IIndexer>());
+
+            Assert.Single(client.GetItems().Where(i => i.DownloadId == downloadId));
+            Assert.Equal(0, _homepageCalls);
+        }
+
+        [Fact]
+        public async Task Download_PreviewStreamUrl_RejectsReleaseAndEnqueuesNothing()
+        {
+            var (client, queue) = CreateClient();
+            using var _ = queue;
+            var remoteAlbum = CreateRemoteAlbum("111");
+            remoteAlbum.Release.DownloadUrl = "https://bandcamp.com/stream_redirect?enc=mp3-128&track_id=1&ts=1&t=abc";
+
+            await Assert.ThrowsAsync<NzbDrone.Core.Exceptions.DownloadClientRejectedReleaseException>(
+                () => client.Download(remoteAlbum, Mock.Of<IIndexer>()));
+
+            Assert.Empty(client.GetItems());
+            Assert.Equal(0, _homepageCalls);
+        }
+
         private (BandcampDownloadClient Client, DownloadTaskQueue Queue) CreateClient()
         {
             var httpClient = new Mock<IHttpClient>();

@@ -31,7 +31,22 @@
 **Pre-grab auth gate**
 : The check in `Download()` that asks the session provider for a valid session before enqueueing a
   grab. With no session available, the grab fails as a download-client failure (Lidarr backoff)
-  instead of a failed, blocklisted release.
+  instead of a failed, blocklisted release. Free download page links skip it: they need no session.
+
+**Free download page**
+: The download page behind a release's "Free Download" button when the artist offers it free with no
+  email required: `https://bandcamp.com/download?fsig=…&id=…&ts=…&type=…`, signed by Bandcamp with
+  `fsig` and exposed as `freeDownloadPage` in the album page's `data-tralbum`. Bandcamp serves it to
+  logged-out fans, so the plugin fetches it with no account cookie and never renews a session over it.
+
+**Email-gated / $0 claim**
+: A free release that asks for an email address, or a name-your-price release bought at $0. Bandcamp
+  completes both through its email or checkout step and mails a download link. The fan does that step in
+  their browser; the plugin never submits an email address or touches `/checkout`.
+
+**Preview stream**
+: The 128kbps `mp3-128` audio behind the play button (`/stream`, `stream_redirect`, bcbits `/stream/`).
+  A preview of the release, not a download; the plugin refuses these URLs.
 
 **User-assisted renewal**
 : A visible isolated Bandcamp login on the user's desktop, followed by minimal identity extraction and read-only expected-fan validation through the named owner's existing replacement transaction. The user personally completes CAPTCHA, verification and account selection.

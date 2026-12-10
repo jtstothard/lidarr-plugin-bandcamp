@@ -373,6 +373,36 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         }
 
         /// <summary>
+        /// Reads how a public album or track page offers its download (<c>data-tralbum</c>):
+        /// one anonymous GET of the page a fan would open, rate limited like every other request.
+        /// Never touches <c>/checkout</c>, <c>/email_download</c> or stream URLs.
+        /// </summary>
+        /// <param name="releasePageUrl">A public <c>https://artist.bandcamp.com/album/…</c> or <c>/track/…</c> URL.</param>
+        /// <returns>The offer, or null when the page carries no release data.</returns>
+        public async Task<BandcampReleaseOffer?> GetReleaseOfferAsync(string releasePageUrl)
+        {
+            if (!BandcampDownloadLink.IsPublicReleasePage(releasePageUrl))
+            {
+                throw new DownloadException("Only public bandcamp.com album or track pages can be checked for a free download.");
+            }
+
+            _logger.Debug("Bandcamp API: Checking public release page for an artist-enabled free download");
+
+            // No cookies: this is the public page, and account cookies never leave bandcamp.com anyway.
+            var request = _httpClient.CreateRequestBuilder(releasePageUrl, string.Empty).Build();
+            var response = await _httpClient.ExecuteAsync(request, observeIdentity: false);
+            var content = response.Content ?? string.Empty;
+
+            if (BandcampReleaseOffer.IsChallengePage(content))
+            {
+                throw new DownloadException(
+                    "Bandcamp answered with a browser challenge page instead of the release page. Wait a while and try again; the plugin does not solve challenges.");
+            }
+
+            return BandcampReleaseOffer.Parse(content);
+        }
+
+        /// <summary>
         /// Largest statdownload body treated as a JSON/text pointer. Anything bigger
         /// that is not a ZIP is not a pointer we understand.
         /// </summary>
@@ -497,10 +527,27 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                         {
                             if (result.ValueKind != JsonValueKind.String || result.GetString() != "ok")
                             {
-                                var expired = root.TryGetProperty("errortype", out var error) &&
-                                    error.ValueKind == JsonValueKind.String && error.GetString() == "ExpirationError";
+                                var errorType = root.TryGetProperty("errortype", out var error) && error.ValueKind == JsonValueKind.String
+                                    ? error.GetString()
+                                    : null;
+
+                                // Artist-enabled free downloads always answer this way (observed 2026-12-10):
+                                // the signed fsig link is re-issued as retry_url, which serves the file. Follow
+                                // it only to Bandcamp's own hosts; an empty retry_url means the claim expired.
+                                if (errorType == "ExpiredFreeDownloadError" &&
+                                    root.TryGetProperty("retry_url", out var freeRetry) && freeRetry.ValueKind == JsonValueKind.String &&
+                                    !string.IsNullOrWhiteSpace(freeRetry.GetString()))
+                                {
+                                    var pointer = ValidatedArchivePointer(freeRetry.GetString());
+                                    if (!IsArchiveRedirect(new Uri(pointer.DownloadUrl!)))
+                                        throw new DownloadException("Bandcamp free download retry pointed outside Bandcamp; no file request was sent.");
+                                    _logger.Debug("Bandcamp API: Free download re-issued by the resolver");
+                                    return pointer;
+                                }
+
+                                var expired = errorType is "ExpirationError" or "ExpiredFreeDownloadError";
                                 throw new DownloadException(expired
-                                    ? "Bandcamp download link has expired; no archive request or credential retry was made. Refresh the owned download page."
+                                    ? "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link."
                                     : "Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");
                             }
                             if (root.TryGetProperty("download_url", out var archive) && archive.ValueKind == JsonValueKind.String &&
