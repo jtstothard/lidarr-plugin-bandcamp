@@ -404,7 +404,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             try
             {
-                await ExtractDownloadAsync(tempFile, item.OutputPath, cancellationToken).ConfigureAwait(false);
+                await ExtractDownloadAsync(tempFile, item.OutputPath, SingleFileBaseName(item), cancellationToken).ConfigureAwait(false);
                 NormalizeExtractedMetadata(item.OutputPath, item);
             }
             finally
@@ -421,7 +421,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         /// (Bandcamp sometimes serves individual tracks as bare FLAC, not zipped).
         /// </summary>
         private async Task ExtractDownloadAsync(
-            string archivePath, string outputDir, CancellationToken cancellationToken)
+            string archivePath, string outputDir, string singleFileBaseName, CancellationToken cancellationToken)
         {
             await Task.Run(() =>
             {
@@ -435,9 +435,10 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 }
                 else
                 {
-                    // Single file (e.g., bare FLAC) — move to output directory with proper extension
+                    // Single file (e.g., bare FLAC): Lidarr falls back to the file name when tags are thin,
+                    // so name it after the track rather than the download ID.
                     var extension = DetectFileExtension(archivePath) ?? ".flac";
-                    var fileName = Path.GetFileNameWithoutExtension(archivePath) + extension;
+                    var fileName = singleFileBaseName + extension;
                     var destPath = Path.Combine(outputDir, fileName);
 
                     _logger.Debug("Bandcamp download proxy: Moving single file to {0}", destPath);
@@ -445,6 +446,48 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                     NormalizeFilePermissions(destPath);
                 }
             }, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// File name (without extension) for a release Bandcamp serves as one bare audio file:
+        /// "01 - Track" from Lidarr's track list, else "Artist - Album", else the release title.
+        /// </summary>
+        internal static string SingleFileBaseName(BandcampDownloadItem item)
+        {
+            var context = item.RetagContext;
+            string name;
+
+            if (context?.Tracks.Count == 1 && !string.IsNullOrWhiteSpace(context.Tracks[0].Title))
+            {
+                var track = context.Tracks[0];
+                name = track.AbsoluteTrackNumber > 0
+                    ? $"{track.AbsoluteTrackNumber:00} - {track.Title}"
+                    : track.Title;
+            }
+            else if (context != null && !string.IsNullOrWhiteSpace(context.AlbumTitle))
+            {
+                name = $"{context.ArtistName} - {context.AlbumTitle}";
+            }
+            else
+            {
+                name = item.Title;
+            }
+
+            name = MakeValidFileName(name);
+            if (string.IsNullOrEmpty(name))
+            {
+                name = string.IsNullOrEmpty(item.DownloadId) ? "download" : item.DownloadId;
+            }
+
+            return name;
+        }
+
+        private static string MakeValidFileName(string value)
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            var chars = value.Select(c => invalid.Contains(c) || c is '/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|' ? ' ' : c).ToArray();
+            var name = Regex.Replace(new string(chars), @"\s+", " ").Trim().TrimEnd('.');
+            return name.Length > 150 ? name[..150].TrimEnd() : name;
         }
 
         private void NormalizeExtractedMetadata(string outputDir, BandcampDownloadItem item)
@@ -472,20 +515,33 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                 return;
             }
 
+            var trackIdsSkipped = false;
             for (var i = 0; i < audioFiles.Count; i++)
             {
                 try
                 {
-                    ApplyCanonicalTagsToFile(audioFiles[i].Path, item.RetagContext, i, audioFiles.Count, audioFiles[i].ExistingTag);
+                    trackIdsSkipped |= !ApplyCanonicalTagsToFile(audioFiles[i].Path, item.RetagContext, i, audioFiles.Count, audioFiles[i].ExistingTag);
                 }
                 catch (Exception ex)
                 {
-                    _logger.Debug(ex, "Bandcamp download proxy [{0}]: Failed to normalize tags for {1}", item.DownloadId, audioFiles[i].Path);
+                    // Lidarr matches imports on these tags; an untagged single track fails its album match.
+                    _logger.Warn(ex, "Bandcamp download proxy [{0}]: Could not write Lidarr's tags to {1}; Lidarr may need a manual import",
+                        item.DownloadId, Path.GetFileName(audioFiles[i].Path));
                 }
+            }
+
+            if (trackIdsSkipped)
+            {
+                _logger.Warn("Bandcamp download proxy [{0}]: This Lidarr version's tag type has no recognised MusicBrainz track ID properties; album and release tags were still written",
+                    item.DownloadId);
             }
         }
 
-        internal static void ApplyCanonicalTagsToFile(string path,
+        /// <summary>
+        /// Writes Lidarr's album, artist and MusicBrainz identity onto one file. Returns false when the
+        /// running Lidarr's tag type has no recognised track-ID properties; everything else is still written.
+        /// </summary>
+        internal static bool ApplyCanonicalTagsToFile(string path,
                                                       BandcampRetagContext context,
                                                       int fileIndex,
                                                       int totalFiles,
@@ -516,10 +572,11 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             tag.MusicBrainzArtistId = context.ArtistMusicBrainzId ?? tag.MusicBrainzArtistId;
             tag.MusicBrainzReleaseArtistId = context.PreferredRelease?.ReleaseArtistMusicBrainzId ?? context.ArtistMusicBrainzId ?? tag.MusicBrainzReleaseArtistId;
             tag.MusicBrainzReleaseGroupId = context.AlbumMusicBrainzId ?? tag.MusicBrainzReleaseGroupId;
-            tag.MusicBrainzTrackId = trackContext?.RecordingMusicBrainzId ?? tag.MusicBrainzTrackId;
-            tag.MusicBrainzReleaseTrackId = trackContext?.ReleaseTrackMusicBrainzId ?? tag.MusicBrainzReleaseTrackId;
+            var trackIdsWritten = BandcampAudioTagTrackIds.TryApply(
+                tag, trackContext?.RecordingMusicBrainzId, trackContext?.ReleaseTrackMusicBrainzId);
             tag.MusicBrainzAlbumComment = context.AlbumDisambiguation ?? tag.MusicBrainzAlbumComment;
             tag.Write(path);
+            return trackIdsWritten;
         }
 
         private static BandcampRetagTrackContext? ResolveTrackContext(BandcampRetagContext context,

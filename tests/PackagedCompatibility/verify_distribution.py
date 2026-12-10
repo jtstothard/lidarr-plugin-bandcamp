@@ -14,7 +14,8 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-package, receipt_path = map(Path, sys.argv[1:])
+# Extra ZIPs are the same gated DLL repackaged for another runtime's installer (net10.0 for Lidarr 4).
+package, receipt_path, *twins = map(Path, sys.argv[1:])
 receipt = json.loads(receipt_path.read_text())
 require(receipt['passed'] is True, 'Unsuccessful gate receipt')
 pins = json.loads((HERE / 'matrix.json').read_text())
@@ -30,4 +31,9 @@ require(all(s['types'] > 0 and s['members'] > 0 and not (s['missingTypes'] or s[
 verify(package, receipt['packageSha256'])
 with zipfile.ZipFile(package) as archive:
     require(hashlib.sha256(archive.read('Lidarr.Plugin.Bandcamp.dll')).hexdigest() == receipt['pluginSha256'], 'DLL hash differs')
-print('Verified distribution ZIP and DLL:', receipt['packageSha256'], receipt['pluginSha256'])
+for twin in twins:
+    with zipfile.ZipFile(twin) as archive:
+        require(archive.namelist() == ['Lidarr.Plugin.Bandcamp.dll'], f'{twin.name} must contain exactly Lidarr.Plugin.Bandcamp.dll')
+        require(hashlib.sha256(archive.read('Lidarr.Plugin.Bandcamp.dll')).hexdigest() == receipt['pluginSha256'], f'{twin.name} DLL hash differs')
+print('Verified distribution ZIP and DLL:', receipt['packageSha256'], receipt['pluginSha256'],
+      *(f'+ {twin.name}' for twin in twins))

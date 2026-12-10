@@ -6,4 +6,5 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup><Compile Remove="Scanner*/**/*.cs" /></ItemGroup>
+  <ItemGroup><None Include="Fixtures/silence.flac" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
 </Project>

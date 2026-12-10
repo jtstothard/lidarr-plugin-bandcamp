@@ -20,5 +20,16 @@
     "releaseId": 438043540,
     "assetId": 722940621,
     "publishedAt": "2026-11-08T15:52:21Z"
+  },
+  "lidarr4": {
+    "version": "4.0.0.5292",
+    "releaseApi": "https://api.github.com/repos/Lidarr/Lidarr/releases/475222650",
+    "releaseCommit": "b2bc70f5b252b407cb15a80773185c8412635cb8",
+    "url": "https://github.com/Lidarr/Lidarr/releases/download/v4.0.0.5292/Lidarr.develop.4.0.0.5292.linux-core-x64.tar.gz",
+    "sha256": "6b014ced8c35877473862bec9001fd755b4d24c107153a1e9e9e51d9c4076046",
+    "coreSha256": "321e0b179f301377fb6eada45dc03440a65024ebacd8dee345cc5e62ef99d5f2",
+    "releaseId": 475222650,
+    "assetId": 855489519,
+    "publishedAt": "2026-12-09T13:23:44Z"
   }
 }

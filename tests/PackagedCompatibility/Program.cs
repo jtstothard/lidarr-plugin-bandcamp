@@ -21,6 +21,27 @@ const string legacyExpiredCause = "session cookie expired or invalid; paste a fr
 // obsolete diagnosis from a package exposing the new validation contract.
 var expectedCause = plugin.GetType("NzbDrone.Core.Download.Clients.Bandcamp.Session.BandcampValidationOutcome") != null
     ? signedOutCause : legacyExpiredCause;
+if (scenario == "retag")
+{
+    // Canonical retag of a real FLAC through this runtime's AudioTag/TagLib, read back via
+    // Lidarr's own AudioTag -> ParsedTrackInfo conversion (each version's ID semantics).
+    if (expected != "behavior")
+        throw new ArgumentException("The retag scenario only runs as behavior");
+    var retag = RetagProbe.Run(plugin, context);
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        processId = Environment.ProcessId,
+        hostRuntime = Environment.Version.ToString(),
+        scenario,
+        diagnosticPassed = false,
+        behavioralPassed = retag.Passed,
+        observed = retag.Observed,
+        exception = retag.Error?.GetType().FullName,
+        message = retag.Error?.Message,
+        assemblies = LoadedAssemblies()
+    }, new JsonSerializerOptions { WriteIndented = true }));
+    return retag.Passed ? 0 : 1;
+}
 object? provider = null;
 if (scenario is "healthy" or "warning" or "restored" or "disabled" or "multiple")
 {
@@ -76,16 +97,7 @@ var passed = expected switch
     }),
     _ => throw new ArgumentException("Expected behavior, healthy or known-bad")
 };
-var assemblies = context.Assemblies.Select(a => new
-{
-    name = a.GetName().Name,
-    identity = a.FullName,
-    path = a.Location,
-    sha256 = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(a.Location)))
-}).OrderBy(a => a.name).ToArray();
-if (!assemblies.Any(a => a.name == "Lidarr.Core") ||
-    assemblies.Where(a => a.name != plugin.GetName().Name).Any(a => Path.GetDirectoryName(a.path) != runtime))
-    throw new Exception("Application dependency escaped the selected runtime");
+var assemblies = LoadedAssemblies();
 Console.WriteLine(JsonSerializer.Serialize(new
 {
     processId = Environment.ProcessId,
@@ -103,6 +115,101 @@ Console.WriteLine(JsonSerializer.Serialize(new
     assemblies
 }, new JsonSerializerOptions { WriteIndented = true }));
 return passed ? 0 : 1;
+
+object[] LoadedAssemblies()
+{
+    var loaded = context.Assemblies.Select(a => new
+    {
+        name = a.GetName().Name,
+        identity = a.FullName,
+        path = a.Location,
+        sha256 = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(a.Location)))
+    }).OrderBy(a => a.name).ToArray();
+    if (!loaded.Any(a => a.name == "Lidarr.Core") ||
+        loaded.Where(a => a.name != plugin.GetName().Name).Any(a => Path.GetDirectoryName(a.path) != runtime))
+        throw new Exception("Application dependency escaped the selected runtime");
+    return loaded.Cast<object>().ToArray();
+}
+
+static class RetagProbe
+{
+    private const BindingFlags Instance = BindingFlags.Public | BindingFlags.Instance;
+
+    private static readonly Dictionary<string, string> Expected = new()
+    {
+        ["AlbumTitle"] = "Probe Album",
+        ["Title"] = "Probe Track",
+        ["ArtistTitle"] = "Probe Artist",
+        ["ReleaseMBId"] = "release-mbid",
+        ["RecordingMBId"] = "recording-mbid",
+        ["TrackMBId"] = "release-track-mbid"
+    };
+
+    public static (bool Passed, Dictionary<string, string?> Observed, Exception? Error) Run(Assembly plugin, AssemblyLoadContext context)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "bandcamp-retag-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(directory, "01 - fixture.flac");
+        var observed = new Dictionary<string, string?>();
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "silence.flac"), path);
+            var retagContext = New(plugin, "BandcampRetagContext", new()
+            {
+                ["ArtistName"] = "Probe Artist",
+                ["AlbumTitle"] = "Probe Album",
+                ["AlbumMusicBrainzId"] = "release-group-mbid",
+                ["PreferredRelease"] = New(plugin, "BandcampRetagReleaseContext", new()
+                {
+                    ["ReleaseMusicBrainzId"] = "release-mbid",
+                    ["DiscCount"] = 1
+                })
+            });
+            var tracks = (System.Collections.IList)retagContext.GetType().GetProperty("Tracks", Instance)!.GetValue(retagContext)!;
+            tracks.Add(New(plugin, "BandcampRetagTrackContext", new()
+            {
+                ["AbsoluteTrackNumber"] = 1,
+                ["MediumNumber"] = 1,
+                ["Title"] = "Probe Track",
+                ["RecordingMusicBrainzId"] = "recording-mbid",
+                ["ReleaseTrackMusicBrainzId"] = "release-track-mbid"
+            }));
+
+            var apply = plugin.GetType("NzbDrone.Core.Download.Clients.Bandcamp.BandcampDownloadProxy", true)!
+                .GetMethod("ApplyCanonicalTagsToFile", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            // Older packages return void; a false return means track IDs were skipped.
+            var wrote = apply.Invoke(null, new object?[] { path, retagContext, 0, 1, null }) is not bool written || written;
+
+            var core = context.LoadFromAssemblyName(new AssemblyName("Lidarr.Core"));
+            var audioTag = core.GetType("NzbDrone.Core.MediaFiles.AudioTag", true)!;
+            var tag = Activator.CreateInstance(audioTag, path)!;
+            var parsed = audioTag.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .Single(m => m.Name == "op_Implicit" && m.ReturnType.Name == "ParsedTrackInfo")
+                .Invoke(null, new[] { tag })!;
+            foreach (var name in Expected.Keys)
+                observed[name] = parsed.GetType().GetProperty(name, Instance)?.GetValue(parsed)?.ToString();
+            observed["trackIdsWritten"] = wrote.ToString();
+            return (wrote && Expected.All(e => observed[e.Key] == e.Value), observed, null);
+        }
+        catch (TargetInvocationException e)
+        {
+            return (false, observed, e.InnerException);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static object New(Assembly plugin, string name, Dictionary<string, object> values)
+    {
+        var type = plugin.GetType("NzbDrone.Core.Download.Clients.Bandcamp." + name, true)!;
+        var instance = Activator.CreateInstance(type, nonPublic: true)!;
+        foreach (var (property, value) in values)
+            type.GetProperty(property, Instance)!.SetValue(instance, value);
+        return instance;
+    }
+}
 
 sealed class RuntimeContext(string runtime) : AssemblyLoadContext("selected-runtime", isCollectible: false)
 {

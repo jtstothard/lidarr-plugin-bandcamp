@@ -12,6 +12,8 @@ using NzbDrone.Common.Http;
 using NzbDrone.Core.Download.Clients.Bandcamp;
 using NzbDrone.Core.Download.Clients.Bandcamp.Session;
 using NzbDrone.Core.Http.Bandcamp;
+using NzbDrone.Core.MediaFiles;
+using NzbDrone.Core.Parser.Model;
 using Xunit;
 
 namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
@@ -37,6 +39,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         private readonly string _tempRoot;
         private string? _albumPage;
         private string _freeDownloadPage = FreeDownloadPageBody();
+        private byte[] _fileBytes = Mp3Bytes;
 
         public BandcampFreeDownloadProxyFixture()
         {
@@ -65,7 +68,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
                                  @"&fsig=fedcba9876543210fedcba9876543210&id=2000000001&ts=1796916236.2"",""errortype"":""ExpiredFreeDownloadError"",""url"":""popplers5.bandcamp.com/statdownload/track"",""host"":""scruffycentral-1""} ) };", request),
                         var retry when retry.StartsWith("https://popplers5.bandcamp.com/download/track?enc=", StringComparison.Ordinal) &&
                                        retry.Contains("&fsig=fedcba9876543210fedcba9876543210&", StringComparison.Ordinal) =>
-                            new HttpResponse(request, new HttpHeader { { "Content-Type", "audio/mpeg" } }, Mp3Bytes, HttpStatusCode.OK),
+                            new HttpResponse(request, new HttpHeader { { "Content-Type", "audio/mpeg" } }, _fileBytes, HttpStatusCode.OK),
                         _ => Text(@"{""items"": []}", request)
                     };
                 });
@@ -86,6 +89,46 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
             Assert.Contains(_requests, r => r.Url.FullUri.Contains("/statdownload/track?enc=mp3-320&", StringComparison.Ordinal));
             AssertNoCookieSent();
             AssertNoAccountOrGateRequests();
+        }
+
+        [Fact]
+        public async Task FreeSingleTrackFlac_IsNamedAfterTheTrackAndCarriesLidarrsTags()
+        {
+            // Live 2026-12-10: Bandcamp serves a free track as one bare FLAC whose tags have no album.
+            // Lidarr then rejected the import (64.5 % vs 80 %) until it was retagged and named.
+            _fileBytes = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "ext", "Lidarr", "src", "NzbDrone.Core.Test", "Files", "Media", "nin.flac"));
+            var item = Item(FreePage);
+            item.RetagContext = new BandcampRetagContext
+            {
+                ArtistName = "Colour Me Wednesday",
+                AlbumTitle = "Blossom (Teenage Fire Remix)",
+                AlbumMusicBrainzId = "release-group-mbid",
+                PreferredRelease = new BandcampRetagReleaseContext { ReleaseMusicBrainzId = "release-mbid", DiscCount = 1 },
+                Tracks =
+                {
+                    new BandcampRetagTrackContext
+                    {
+                        AbsoluteTrackNumber = 1,
+                        MediumNumber = 1,
+                        Title = "Blossom (Teenage Fire Remix)",
+                        RecordingMusicBrainzId = "recording-mbid",
+                        ReleaseTrackMusicBrainzId = "release-track-mbid"
+                    }
+                }
+            };
+
+            await _subject.ExecuteDownloadAsync(item, CancellationToken.None);
+
+            var file = Assert.Single(Directory.GetFiles(_tempRoot));
+            Assert.Equal("01 - Blossom (Teenage Fire Remix).flac", Path.GetFileName(file));
+            ParsedTrackInfo parsed = new AudioTag(file);
+            Assert.Equal("Blossom (Teenage Fire Remix)", parsed.AlbumTitle);
+            Assert.Equal("Blossom (Teenage Fire Remix)", parsed.Title);
+            Assert.Equal("release-mbid", parsed.ReleaseMBId);
+            Assert.Equal("recording-mbid", parsed.RecordingMBId);
+            Assert.Equal("release-track-mbid", parsed.TrackMBId);
+            AssertNoCookieSent();
         }
 
         [Fact]
