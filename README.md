@@ -140,7 +140,7 @@ How each one runs:
 
 - **Free download page links** (`fsig=` in the URL) are fetched without your account, the way Bandcamp serves them to logged-out fans. They don't need a working session, and a failure never triggers a login.
 - **Album page URLs** go through your collection first, then one request to the public page. If the artist offers a direct free download, the plugin uses it. If the release needs an email or a $0 checkout, the grab fails with a message saying so, and the plugin submits nothing on your behalf.
-- **Other download page links** (no `fsig=`, which may include links from Bandcamp's email) download through your session, like a purchase.
+- **Links from Bandcamp's email** (`bandcamp.com/download?from=email&…`) and other download page links without `fsig=` download through your session, like a purchase. An older emailed link may only work for an account that lists that email under Bandcamp Settings → Fan → Payment email addresses.
 
 Push with Lidarr's release push API. The album must already be in Lidarr and wanted, and the title must parse as `Artist - Album`. Add `#format=…` to choose a format (`flac`, `mp3-320`, `mp3-v0`, `alac`, `wav`, `aiff-lossless`, `vorbis`, `aac-hi`; default `flac`) and put the matching quality in the title so your profile accepts it:
 

@@ -19,6 +19,20 @@ One anonymous GET each of a public free track page and the free download page it
   are `https://popplers5.bandcamp.com/download/track?enc=<format>&fsig=…&id=…&ts=…`, which the existing
   statdownload resolver already rewrites to `/statdownload/…`. The blob also carries `logged_out_fan`,
   `is_pure_free`, `is_name_your_price` and `stale_free_download`.
+- Statdownload for a free link, anonymous: never `result: ok`. It answers `result: err`,
+  `errortype: ExpiredFreeDownloadError` with a fresh `retry_url`
+  (`https://popplers5.bandcamp.com/download/track?enc=…&fsig=…&id=…&ts=…`). A GET of that URL served the
+  file directly (200 `audio/mpeg`, ID3 header) for a 1.6 MB free track. Page cookies (`cart_client_id`,
+  `BACKENDID3`) made no difference. An empty `retry_url` means the claim expired.
+- Emailed claim links (three real "Your download from …" emails, 2022): plain-text body "To start your free
+  download of "<title>," please click the following link", sender display name = artist or label, link
+  `http://bandcamp.com/download?from=email&id=<10>&payment_id=<10>&sig=<32>&type=album` (one used
+  `from=code`). No `fsig`, and plain `http`. Purchase receipts use
+  `https://bandcamp.com/download?from=receipt&payment_id=…&sig=…` instead.
+- One of those 2022 emailed links still opens its download page anonymously (all eight formats,
+  `payment_type: "email"`), but statdownload answers `ExpirationError` with an empty `retry_url`. A
+  third-party tool reports that an expired emailed claim downloads only when its payment email is linked to
+  the fan account, so emailed links go through the account session.
 - Third-party tools confirm the other two cases: email-gated free releases and $0 name-your-price go
   through `POST /email_download` or the checkout, and Bandcamp mails a download link. Bandcamp's Help
   Centre says a $0 purchase is not added to the collection.
@@ -29,12 +43,14 @@ One anonymous GET each of a public free track page and the free download page it
 |---|---|---|
 | `bandcamp.com/download?…fsig=…` | none; skips the pre-grab gate | download page → statdownload → file, no cookie |
 | `artist.bandcamp.com/album/…` or `/track/…` | required | collection lookup; on a miss, one anonymous GET of the public page; if `freeDownloadPage` is valid, the anonymous flow above |
-| other `bandcamp.com/download?…` (purchase or emailed links) | required | unchanged |
+| other `bandcamp.com/download?…` (purchases, and emailed links: `http` is upgraded to `https`) | required | unchanged |
 | `/stream`, `stream_redirect`, bcbits `/stream/` | n/a | refused before any request; the client rejects the release |
 
 - Email-gated free (`download_pref == 1`, no `freeDownloadPage`) and $0 name-your-price
   (`minimum_price == 0`) fail with a message naming the release page and telling the fan to claim it in
   the browser and push the emailed link. Nothing is posted.
+- The statdownload resolver follows `retry_url` only for `ExpiredFreeDownloadError`, and only to
+  bandcamp.com or bcbits.com hosts. Purchase `ExpirationError` handling is unchanged.
 - Free-download failures never call `RenewAsync`, because a free link says nothing about the account
   session.
 - Download page detection now requires the host to be `bandcamp.com` or a subdomain of it. Previously any
@@ -46,8 +62,8 @@ One anonymous GET each of a public free track page and the free download page it
 Lidarr already has an entry point: `POST /api/v1/release/push` with `protocol: "Bandcamp"` reaches
 `BandcampDownloadClient.Download`. No new UI or command is needed.
 
-Unverified: the exact parameters of the link in Bandcamp's emails. It is handled as a `bandcamp.com/download`
-page: anonymously if it carries `fsig`, otherwise with the session, as for purchases.
+Unverified: whether a freshly emailed claim link downloads anonymously before it expires. It doesn't need to,
+because it goes through the session, but a fresh sample would confirm the session path end to end.
 
 ## Phase 2: discovery assessment (deferred)
 

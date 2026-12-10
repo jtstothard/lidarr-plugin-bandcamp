@@ -527,8 +527,25 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                         {
                             if (result.ValueKind != JsonValueKind.String || result.GetString() != "ok")
                             {
-                                var expired = root.TryGetProperty("errortype", out var error) &&
-                                    error.ValueKind == JsonValueKind.String && error.GetString() == "ExpirationError";
+                                var errorType = root.TryGetProperty("errortype", out var error) && error.ValueKind == JsonValueKind.String
+                                    ? error.GetString()
+                                    : null;
+
+                                // Artist-enabled free downloads always answer this way (observed 2026-12-10):
+                                // the signed fsig link is re-issued as retry_url, which serves the file. Follow
+                                // it only to Bandcamp's own hosts; an empty retry_url means the claim expired.
+                                if (errorType == "ExpiredFreeDownloadError" &&
+                                    root.TryGetProperty("retry_url", out var freeRetry) && freeRetry.ValueKind == JsonValueKind.String &&
+                                    !string.IsNullOrWhiteSpace(freeRetry.GetString()))
+                                {
+                                    var pointer = ValidatedArchivePointer(freeRetry.GetString());
+                                    if (!IsArchiveRedirect(new Uri(pointer.DownloadUrl!)))
+                                        throw new DownloadException("Bandcamp free download retry pointed outside Bandcamp; no file request was sent.");
+                                    _logger.Debug("Bandcamp API: Free download re-issued by the resolver");
+                                    return pointer;
+                                }
+
+                                var expired = errorType is "ExpirationError" or "ExpiredFreeDownloadError";
                                 throw new DownloadException(expired
                                     ? "Bandcamp download link has expired; no archive request or credential retry was made. Open the download page again (or claim the free download again) for a fresh link."
                                     : "Bandcamp resolver did not report a ready download; no archive request or credential retry was made.");

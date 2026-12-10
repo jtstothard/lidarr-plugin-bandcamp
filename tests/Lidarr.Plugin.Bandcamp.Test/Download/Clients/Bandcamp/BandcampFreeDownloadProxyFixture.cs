@@ -57,10 +57,15 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
                         "https://bandcamp.com" => Text(Homepage, request),
                         FreePage => Text(_freeDownloadPage, request),
                         AlbumPage when _albumPage != null => Text(_albumPage, request),
+                        // Live shape (2026-12-10): an anonymous free download is never "ok"; the resolver
+                        // re-issues the signed link as retry_url, and a GET of that serves the file.
                         var stat when Regex.IsMatch(stat, @"^https://popplers5\.bandcamp\.com/statdownload/track\?enc=(mp3-320|flac)&fsig=0123456789abcdef0123456789abcdef&id=2000000001&ts=1796915224\.1179544840&\.rand=\d+&\.vrs=1$") =>
-                            Text(@"if ( window.Downloads ) { Downloads.statResult( {""result"":""ok"",""url"":""/status"",""download_url"":""https://p4.bcbits.com/download/track/free.mp3""} ) };", request),
-                        "https://p4.bcbits.com/download/track/free.mp3" => new HttpResponse(request,
-                            new HttpHeader { { "Content-Type", "audio/mpeg" } }, Mp3Bytes, HttpStatusCode.OK),
+                            Text(@"if ( window.Downloads ) { Downloads.statResult( {""result"":""err"",""retry_url"":""https://popplers5.bandcamp.com/download/track?enc=" +
+                                 Regex.Match(stat, "enc=([^&]+)").Groups[1].Value +
+                                 @"&fsig=fedcba9876543210fedcba9876543210&id=2000000001&ts=1796916236.2"",""errortype"":""ExpiredFreeDownloadError"",""url"":""popplers5.bandcamp.com/statdownload/track"",""host"":""scruffycentral-1""} ) };", request),
+                        var retry when retry.StartsWith("https://popplers5.bandcamp.com/download/track?enc=", StringComparison.Ordinal) &&
+                                       retry.Contains("&fsig=fedcba9876543210fedcba9876543210&", StringComparison.Ordinal) =>
+                            new HttpResponse(request, new HttpHeader { { "Content-Type", "audio/mpeg" } }, Mp3Bytes, HttpStatusCode.OK),
                         _ => Text(@"{""items"": []}", request)
                     };
                 });
