@@ -107,6 +107,41 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         }
 
         /// <summary>
+        /// The URL for logs: every query value is replaced by <c>&lt;redacted&gt;</c> except <c>from</c>,
+        /// <c>type</c> and <c>format</c>, so <c>sig</c>, <c>payment_id</c>, <c>id</c>, <c>fsig</c> and
+        /// anything Bandcamp adds later never reach a log. The fragment keeps only <c>format</c>.
+        /// Anything that is not an absolute URL comes back as <c>&lt;redacted&gt;</c>.
+        /// </summary>
+        public static string Redact(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+                string.IsNullOrEmpty(uri.Host))
+            {
+                return "<redacted>";
+            }
+
+            var query = RedactParts(uri.Query);
+            var fragment = RedactParts(uri.Fragment);
+            return $"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}" +
+                   (query.Length == 0 ? string.Empty : "?" + query) +
+                   (fragment.Length == 0 ? string.Empty : "#" + fragment);
+        }
+
+        private static string RedactParts(string parts)
+        {
+            var kept = new System.Collections.Generic.List<string>();
+            foreach (var part in parts.TrimStart('?', '#').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var split = part.Split('=', 2);
+                kept.Add(split.Length == 2 && split[0] is "from" or "type" or "format"
+                    ? part
+                    : split[0] + "=<redacted>");
+            }
+
+            return string.Join("&", kept);
+        }
+
+        /// <summary>
         /// A public album or track page on a bandcamp.com subdomain
         /// (<c>https://artist.bandcamp.com/album/…</c> or <c>/track/…</c>).
         /// </summary>
