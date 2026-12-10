@@ -118,11 +118,14 @@ jobs:
 
       - name: Zip plugin
         run: |
+          # Lidarr's installer picks the asset named after its runtime: Lidarr 3 (.NET 8) takes
+          # net8.0.zip, Lidarr 4 (.NET 10) takes net10.0.zip. Both hold the same gated DLL.
           cd src/Lidarr.Plugin.Bandcamp/bin/Release/net8.0
-          zip "${{ github.workspace }}/${{ env.PLUGIN_NAME }}.net8.0.zip" \
-            "${{ env.PLUGIN_NAME }}.dll"
-          echo "Created ${{ env.PLUGIN_NAME }}.net8.0.zip"
-          ls -la "${{ github.workspace }}/${{ env.PLUGIN_NAME }}.net8.0.zip"
+          for framework in net8.0 net10.0; do
+            zip "${{ github.workspace }}/${{ env.PLUGIN_NAME }}.${framework}.zip" \
+              "${{ env.PLUGIN_NAME }}.dll"
+            ls -la "${{ github.workspace }}/${{ env.PLUGIN_NAME }}.${framework}.zip"
+          done
 
       - name: Check compatibility gate and scanner controls
         run: |
@@ -132,6 +135,7 @@ jobs:
           python3 tests/PackagedCompatibility/test_gate.py
           python3 tests/PackagedCompatibility/gate.py "${PLUGIN_NAME}.net8.0.zip" --receipt compatibility.json
           python3 tests/PackagedCompatibility/test_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json
+          python3 tests/PackagedCompatibility/verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json "${PLUGIN_NAME}.net10.0.zip"
 
       - name: Upload checked distribution
         uses: actions/upload-artifact@v7
@@ -140,6 +144,7 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.PLUGIN_NAME }}.net8.0.zip
+            ${{ env.PLUGIN_NAME }}.net10.0.zip
             compatibility.json
 
   publish:
@@ -154,12 +159,15 @@ jobs:
         with:
           name: checked-distribution
       - name: Verify checked bytes before publication
-        run: python3 tests/PackagedCompatibility/verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json
+        run: python3 tests/PackagedCompatibility/verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json "${PLUGIN_NAME}.net10.0.zip"
 
       - name: Generate changelog
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          echo "## Changelog" > changelog.txt
+          # Lidarr's plugin installer skips releases whose minimum is above the running build.
+          echo "Minimum Lidarr Version: 3.1.4.5029" > changelog.txt
+          echo "" >> changelog.txt
+          echo "## Changelog" >> changelog.txt
           git log --oneline $(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")..HEAD | \
             awk '{print "- " substr($0, index($0,$2))}' >> changelog.txt || true
           cat changelog.txt
@@ -175,3 +183,4 @@ jobs:
           prerelease: false
           files: |
             ${{ env.PLUGIN_NAME }}.net8.0.zip
+            ${{ env.PLUGIN_NAME }}.net10.0.zip

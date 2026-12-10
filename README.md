@@ -22,6 +22,8 @@ Bandcamp indexer and download client for Lidarr. Searches your Bandcamp collecti
 
 Bandcamp will now show up as an available indexer and download client.
 
+Lidarr 3 installs the `net8.0` release asset and Lidarr 4 installs `net10.0`. Both contain the same plugin build, checked against both Lidarr versions. Releases before v1.3.1 had no `net10.0` asset, so Lidarr 4 reported "No compatible release found" for them.
+
 ## Setup
 
 ### Indexer
@@ -142,7 +144,7 @@ How each one runs:
 - **Album page URLs** go through your collection first, then one request to the public page. If the artist offers a direct free download, the plugin uses it. If the release needs an email or a $0 checkout, the grab fails with a message saying so, and the plugin submits nothing on your behalf.
 - **Links from Bandcamp's email** (`bandcamp.com/download?from=email&…`) and other download page links without `fsig=` download through your session, like a purchase. An older emailed link may only work for an account that lists that email under Bandcamp Settings → Fan → Payment email addresses.
 
-Push with Lidarr's release push API. The album must already be in Lidarr and wanted, and the title must parse as `Artist - Album`. Add `#format=…` to choose a format (`flac`, `mp3-320`, `mp3-v0`, `alac`, `wav`, `aiff-lossless`, `vorbis`, `aac-hi`; default `flac`) and put the matching quality in the title so your profile accepts it:
+Push with Lidarr's release push API. The album must already be in Lidarr and wanted, and the title must parse as `Artist - Album`. Leave brackets out of the album part: Lidarr's parser drops anything in parentheses, so push "Blossom (Teenage Fire Remix)" as `Colour Me Wednesday - Blossom Teenage Fire Remix [FLAC]`, or it matches no album. Add `#format=…` to choose a format (`flac`, `mp3-320`, `mp3-v0`, `alac`, `wav`, `aiff-lossless`, `vorbis`, `aac-hi`; default `flac`) and put the matching quality in the title so your profile accepts it:
 
 ```bash
 curl -X POST "http://localhost:8686/api/v1/release/push" \
@@ -155,6 +157,8 @@ curl -X POST "http://localhost:8686/api/v1/release/push" \
         "publishDate": "2026-12-10T00:00:00Z"
       }'
 ```
+
+A free single track arrives as one bare audio file. The plugin names it after Lidarr's track (`01 - Title.flac`) and writes Lidarr's album, artist and MusicBrainz tags into it, so it imports without a manual match.
 
 Free download links are signed by Bandcamp and expire. If a grab says the link expired or the page had no downloads, claim it again. The artist's monthly free-download allowance can also run out. Lidarr logs pushed links at Info level; a free link only grants that one free download.
 
@@ -172,6 +176,9 @@ You need the nightly branch, not stable. Go to Settings → General → change b
 
 **Authentication errors / grabs refused**
 Check the Bandcamp health warning on System → Status and follow the matching step in [Download client sign-in](#download-client-sign-in).
+
+**A download completes but the import says "Album match is not close enough"**
+Plugin versions before v1.3.1 couldn't write tags on Lidarr 4, so single tracks arrived without an album tag. Update the plugin. For a download that's already stuck, use Activity → Queue → Manual Import.
 
 **Search returns nothing**
 Check that you actually bought the album on Bandcamp. Free and $0 downloads never show up in search; push them instead (see [Free and name-your-price downloads](#free-and-name-your-price-downloads)). Also make sure the Bandcamp protocol is enabled in your Delay Profile (Settings → Profiles → Delay Profiles).
@@ -198,6 +205,6 @@ is opt-in only; its default tool invocation performs no account access.
 
 ## Lidarr runtime compatibility
 
-The corrected session-health check supports the pinned Lidarr 3.1.4.5029 and
-3.2.1.5196 nightly builds. See the [support policy and packaged-runtime checks](tests/PackagedCompatibility/SUPPORT.md)
+The session-health check and download retagging are checked against the pinned Lidarr 3.1.4.5029,
+3.2.1.5196 and 4.0.0.5292 builds. See the [support policy and packaged-runtime checks](tests/PackagedCompatibility/SUPPORT.md)
 for exact inputs, scope and reproduction commands. Other builds require qualification.

@@ -32,6 +32,7 @@ def validate(workflow)
   require_gate(!gate.match?(/\|\||;|&&/), 'Gate commands cannot waive failures or chain commands')
   upload = steps[indices[3]].fetch('with')
   require_gate(upload.fetch('name') == 'checked-distribution' && upload.fetch('path').include?('${{ env.PLUGIN_NAME }}.net8.0.zip'), 'Upload must transport checked ZIP')
+  require_gate(upload.fetch('path').include?('${{ env.PLUGIN_NAME }}.net10.0.zip'), 'Upload must transport the net10.0 twin')
   require_gate(upload.fetch('path').include?('compatibility.json'), 'Receipt must travel with ZIP')
   control = jobs.fetch('known-bad-compatibility-control')
   require_gate(!control['if'], 'Known-bad control is required on all events')
@@ -41,11 +42,11 @@ def validate(workflow)
   verify = publication.index { |s| s.fetch('run', '').include?('verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json') && !s['continue-on-error'] && !s['if'] }
   if verify
     command = publication[verify].fetch('run').strip
-    require_gate(command == 'python3 tests/PackagedCompatibility/verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json', 'Publication verification must be an unmodified command')
+    require_gate(command == 'python3 tests/PackagedCompatibility/verify_distribution.py "${PLUGIN_NAME}.net8.0.zip" compatibility.json "${PLUGIN_NAME}.net10.0.zip"', 'Publication verification must be an unmodified command covering both ZIPs')
   end
   release = publication.index { |s| s.fetch('uses', '').include?('action-gh-release') }
   require_gate(download && verify && release && download < verify && verify < release, 'Download and byte verification must precede release')
-  require_gate(publication[release].fetch('with').fetch('files').strip == '${{ env.PLUGIN_NAME }}.net8.0.zip', 'Release must publish checked ZIP')
+  require_gate(publication[release].fetch('with').fetch('files').strip.lines.map(&:strip) == ['${{ env.PLUGIN_NAME }}.net8.0.zip', '${{ env.PLUGIN_NAME }}.net10.0.zip'], 'Release must publish exactly the checked ZIPs')
 end
 
 workflow = YAML.load_file(ARGV[0] || '.github/workflows/build.yml')
@@ -56,6 +57,8 @@ validate(workflow)
   ->(w) { w['jobs']['build']['steps'].find { |s| s['name'] == 'Check compatibility gate and scanner controls' }['run'] += "\ntrue || echo ignored" },
   ->(w) { w['jobs']['publish']['steps'].find { |s| s.fetch('run', '').include?('verify_distribution.py') }['run'] += ' || true; true #' },
   ->(w) { w['jobs']['publish']['needs'].delete('build') },
+  ->(w) { w['jobs']['publish']['steps'].find { |s| s.fetch('run', '').include?('verify_distribution.py') }['run'].sub!(' "${PLUGIN_NAME}.net10.0.zip"', '') },
+  ->(w) { w['jobs']['publish']['steps'].find { |s| s.fetch('uses', '').include?('action-gh-release') }['with']['files'] += "unchecked.zip\n" },
   ->(w) { w['jobs']['publish']['needs'].delete('known-bad-compatibility-control') },
   ->(w) { w['jobs']['build']['continue-on-error'] = true },
   ->(w) { w['jobs']['build']['steps'].find { |s| s['name'] == 'Check compatibility gate and scanner controls' }['continue-on-error'] = true }
@@ -70,4 +73,4 @@ validate(workflow)
   end
   require_gate(rejected, 'Broken topology control was accepted')
 end
-puts 'Publication requires successful unit/build/package/matrix/scan/control checks and verified transported ZIP; seven broken-topology controls rejected.'
+puts 'Publication requires successful unit/build/package/matrix/scan/control checks and verified transported ZIP; nine broken-topology controls rejected.'

@@ -10,8 +10,9 @@ or skipping of a required job prevents publication through GitHub Actions' defau
 successful-needs condition. Upload and release reject missing files.
 
 `ruby tests/PackagedCompatibility/verify_workflow.rb` checks that topology and rejects
-four mutated workflows (either dependency removed, build failure waived, gate failure
-waived). This is configuration verification, not an observed GitHub release run.
+nine mutated workflows (either dependency removed, build or gate failure waived, gate
+replaced or chained, publication check waived or missing the `net10.0` ZIP, an unchecked
+file published). This is configuration verification, not an observed GitHub release run.
 
 ## Reproduce without publishing
 
@@ -37,9 +38,13 @@ python3 tests/PackagedCompatibility/run.py
 ```
 
 `gate.py` has no scenario-selection option: release checks always execute healthy,
-warning, restored, disabled and multiple for **both** pinned runtimes in fresh processes.
+warning, restored, disabled, multiple and retag for **every** pinned runtime in `matrix.json`
+(3.1.4.5029, 3.2.1.5196, 4.0.0.5292) in fresh processes.
 It checks exactly the one-DLL distribution format currently published by this repository;
-extra/duplicate entries fail rather than leave distributed payloads unchecked. Neither
+extra/duplicate entries fail rather than leave distributed payloads unchecked. The `net10.0`
+ZIP for Lidarr 4's installer is not separately gated: `verify_distribution.py <net8.0.zip>
+<receipt> <net10.0.zip>` requires it to hold exactly the gated DLL bytes, both in `build` and
+again in `publish` before release. Neither
 command builds a replacement plugin. The harness and scanner are separately built tools.
 Failed matrix/scan receipts retain `passed: false` and the error. A receipt from a focused
 `run_matrix.py --scenario` invocation cannot authorize publication.

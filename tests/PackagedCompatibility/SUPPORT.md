@@ -2,17 +2,18 @@
 
 Release publication is now gated by [RELEASE-GATE.md](RELEASE-GATE.md) (#58).
 
-The corrected plugin supports the two exact Lidarr builds below. The oldest supported
-build is **3.1.4.5029**. The pinned current nightly is **3.2.1.5196** (the newest public
-release entry on 2026-11-14). No compatibility claim is made for earlier builds,
+The corrected plugin supports the three exact Lidarr builds below. The oldest supported
+build is **3.1.4.5029**. **3.2.1.5196** was the newest public release entry on 2026-11-14;
+**4.0.0.5292** (develop, .NET 10) was added on 2026-12-10 as the newest public entry. No compatibility claim is made for earlier builds,
 intervening builds, future nightlies, or other runtime contracts merely because their
 version falls between these endpoints. Add a build to the tested matrix before claiming
 support for it. Plugin v1.1.2 remains incompatible with 3.2.1.5196.
 
 | Lidarr build | Health warning constructor | Managed packaged scenarios |
 | --- | --- | --- |
-| 3.1.4.5029 | legacy four arguments | healthy, warning, restored, disabled, multiple |
-| 3.2.1.5196 nightly | five arguments including reason | healthy, warning, restored, disabled, multiple |
+| 3.1.4.5029 | legacy four arguments | healthy, warning, restored, disabled, multiple, retag |
+| 3.2.1.5196 nightly | five arguments including reason | healthy, warning, restored, disabled, multiple, retag |
+| 4.0.0.5292 develop | five arguments including reason | healthy, warning, restored, disabled, multiple, retag |
 
 [matrix.json](matrix.json) pins official Linux x64 archives, release/asset IDs, release
 commits, archive hashes and extracted Core hashes. Each scenario uses a fresh process,
@@ -21,6 +22,41 @@ arm64 this executes their managed IL under host .NET 10.0.3; it does **not** est
 native Linux startup, plugin discovery, or the archive's .NET 8 host behavior. Assembly
 binding accommodation and member compatibility are separate; a pinned assembly version
 alone cannot repair a removed constructor.
+
+## Retag policy (Lidarr 4, v1.3.1)
+
+Lidarr 4 renamed `AudioTag.MusicBrainzReleaseTrackId` to `MusicBrainzRecordingId` and swapped
+what `MusicBrainzTrackId` holds:
+
+| Lidarr | `MusicBrainzTrackId` | other property |
+| --- | --- | --- |
+| 3.x and earlier | recording | `MusicBrainzReleaseTrackId` = release track |
+| 4.x | release track | `MusicBrainzRecordingId` = recording |
+
+Up to v1.3.0 the plugin referenced the 3.x property directly. On Lidarr 4 the whole retag method
+failed to JIT with `MissingMethodException`, and the catch logged it at Debug. Production
+(4.0.0.5236) therefore imported Bandcamp's own tags only, and an untagged free single track failed
+Lidarr's album match (64.5 % vs 80 %). `BandcampAudioTagTrackIds` now picks the generation from
+the loaded type by reflection, with neither generation-specific property as a compile-time
+reference. An unrecognised shape writes the other tags and logs a warning; retag failures log at Warn.
+
+The `retag` scenario runs the packaged `ApplyCanonicalTagsToFile` on `Fixtures/silence.flac`
+(0.25 s of ffmpeg-generated silence, no metadata) through each runtime's own `AudioTag` and
+TagLib. It reads the file back through Lidarr's own `AudioTag` → `ParsedTrackInfo` conversion,
+so the expected recording and release-track IDs come from each version's own semantics, not
+the plugin's. Against the published v1.3.0 package this scenario passes on both 3.x builds and fails
+on 4.0.0.5292 with the production exception. The 4.0 ABI scan of v1.3.0 reports exactly the two
+removed accessors.
+
+## Lidarr 4 installer asset
+
+Lidarr's plugin installer selects the release asset whose name contains `net<runtime major>.0.zip`:
+Lidarr 3 (.NET 8) takes `net8.0.zip`, Lidarr 4 (.NET 10) takes `net10.0.zip`. The plugin still
+compiles for net8.0. Releases carry the one gated DLL in both ZIPs. The behaviour matrix already
+runs that DLL's IL on host .NET 10 against each runtime. `verify_distribution.py` requires the
+`net10.0` ZIP to contain exactly the gated DLL bytes, and the workflow topology check requires both ZIPs
+to be checked, transported and published. Release notes state `Minimum Lidarr Version: 3.1.4.5029`,
+which the installer honours.
 
 ## Constructor policy
 
